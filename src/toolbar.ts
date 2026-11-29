@@ -51,7 +51,7 @@ export class Toolbar {
 	private readonly sendBtn: HTMLButtonElement;
 	private readonly approveBtn: HTMLButtonElement;
 	private popover: HTMLElement | null = null;
-	private flashTimer = 0;
+	private readonly flashTimers = new Map<HTMLElement, number>();
 	private readonly onOutside = (e: PointerEvent): void => {
 		if (this.popover && !this.popover.contains(e.target as Node) && !this.colorBtn.contains(e.target as Node)) this.closePopover();
 	};
@@ -100,11 +100,15 @@ export class Toolbar {
 			if (ok && label) {
 				label.textContent = done;
 				btn.addClass("is-done");
-				window.clearTimeout(this.flashTimer);
-				this.flashTimer = window.setTimeout(() => {
-					label.textContent = before;
-					btn.removeClass("is-done");
-				}, 1600);
+				window.clearTimeout(this.flashTimers.get(btn));
+				this.flashTimers.set(
+					btn,
+					window.setTimeout(() => {
+						label.textContent = before;
+						btn.removeClass("is-done");
+						this.flashTimers.delete(btn);
+					}, 1600),
+				);
 			}
 		} finally {
 			btn.disabled = false;
@@ -171,7 +175,8 @@ export class Toolbar {
 
 	destroy(): void {
 		this.closePopover();
-		window.clearTimeout(this.flashTimer);
+		for (const t of this.flashTimers.values()) window.clearTimeout(t);
+		this.flashTimers.clear();
 		this.el.remove();
 		this.view.contentEl.removeClasses(["inkback-host", "inkback-has-bar"]);
 	}

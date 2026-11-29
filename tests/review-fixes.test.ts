@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { App } from "obsidian";
-import { charAnchorAt, charOrigin, parseInk } from "../src/model";
+import { charAnchorAt, charOrigin, parseInk, serializeInk } from "../src/model";
 import { blocksTouch, paletteFor, toolForPointer } from "../src/input";
 import { InkStore } from "../src/store";
 import { FakeVault } from "./obsidian-stub";
@@ -83,5 +83,24 @@ describe("damaged sidecar", () => {
 		const saved = parseInk(vault.files.get(path) ?? "");
 		expect(saved.malformed).toBeUndefined();
 		expect(saved.strokes).toHaveLength(1);
+	});
+});
+
+describe("sidecar format as documented", () => {
+	it("parses the README sample with nothing dropped", () => {
+		const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+		const json = /```json\n([\s\S]*?)```/.exec(readme)?.[1] ?? "";
+		const ink = parseInk(json);
+		const raw = JSON.parse(json) as { strokes: unknown[]; spaces: unknown[] };
+		expect(ink.malformed).toBeUndefined();
+		expect(ink.strokes).toHaveLength(raw.strokes.length);
+		expect(ink.spaces).toHaveLength(raw.spaces.length);
+		expect(JSON.parse(serializeInk(ink))).toEqual(JSON.parse(json));
+	});
+
+	it("keeps keys it does not know inside review", () => {
+		const text = JSON.stringify({ version: 2, strokes: [], review: { round: 2, submittedAt: "2026-11-29T10:12:04.000Z", resolved: [1] } });
+		const back = JSON.parse(serializeInk(parseInk(text))) as { review: unknown };
+		expect(back.review).toEqual({ round: 2, submittedAt: "2026-11-29T10:12:04.000Z", resolved: [1] });
 	});
 });

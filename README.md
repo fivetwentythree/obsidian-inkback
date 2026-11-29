@@ -24,7 +24,7 @@ With Obsidian Sync, turn on *Sync → All other file types* so the sidecars reac
 | Pen | pressure-sensitive stroke |
 | Highlighter | translucent stroke drawn under the text, so the text stays crisp |
 | Eraser | removes whole strokes it touches |
-| Add space | opens a blank band below the current line for drawing; drag the handle on its lower edge to resize |
+| Add space | tap a line to open a blank band below it for drawing; drag the handle on its lower edge to resize. The command opens one below the cursor line |
 | Undo, Redo | ink only; text undo is unchanged |
 | Dim | shows, dims or hides ink from earlier review rounds |
 | Send | writes the sidecar now instead of after the save delay |
@@ -52,18 +52,19 @@ The format is version 2 of the Pencil Layer sidecar, so existing Pencil Layer in
       "tool": "pen",
       "color": "#D55E00",
       "size": 1.6,
+      "style": "notes",
       "anchor": { "line": 12, "hash": "1v8q2x" },
       "xy": [1204, 88, 12, -3, 15, -1],
       "p": [52, 3, -1],
       "round": 2
     }
   ],
-  "spaces": [{ "id": "sp1", "after": 9, "height": 160 }],
+  "spaces": [{ "id": "sp1", "after": { "line": 9, "hash": "k2m7pa" }, "height": 160 }],
   "review": { "round": 2, "submittedAt": "2026-11-29T10:12:04.000Z" }
 }
 ```
 
-`anchor.line` is the zero-based line at save time and `anchor.hash` an FNV-1a hash of its trimmed text, in base 36. When a note changes outside the editor, a stroke stays on its saved line if the hash still matches there, moves to the nearest line with the same hash otherwise, and is clamped into the note if no line matches. `xy` is in tenths of a pixel, x from the left edge of the text column and y from the top of the anchor line; the first point is absolute and the rest are deltas. `p` is pressure in hundredths, delta-encoded the same way.
+`anchor.line` is the zero-based line at save time and `anchor.hash` an FNV-1a hash of its trimmed text, in base 36. When a note changes outside the editor, a stroke stays on its saved line if the hash still matches there, moves to the nearest line with the same hash otherwise, and is clamped into the note if no line matches. `xy` is in tenths of a pixel, x from the left edge of the text column and y from the top of the anchor line; the first point is absolute and the rest are deltas. `p` is pressure in hundredths, delta-encoded the same way. A space's `after` is the anchor of the line it follows, or `"end"`.
 
 New strokes on a line also carry `char`: `{line, ch, dx, dy}`, the character under the stroke's left edge and the stroke's offset from that character's top-left, so the stroke follows the character when the line rewraps. Pencil Layer and inkback both read it.
 

@@ -1,6 +1,7 @@
 // Checks the Obsidian community plugin rules that eslint does not cover. Exit 1 on any failure.
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 
 const fails = [];
 const check = (ok, msg) => {
@@ -38,6 +39,18 @@ check(!/!important/.test(css), "styles.css: !important");
 if (existsSync("main.js")) {
 	const js = read("main.js");
 	check(!/require\(["'](fs|path|child_process)["']\)/.test(js), "main.js: Node module required in the bundle");
+}
+
+// The repo holds the plugin, its tests, docs and scripts, and nothing else: no tool output,
+// notes or receipts, now or in the history that gets pushed.
+const git = (...a) => execFileSync("git", a, { encoding: "utf8" });
+const ROOT = new Set([".gitignore", "AGENTS.md", "LICENSE", "README.md", "esbuild.config.mjs", "eslint.config.mjs", "manifest.json", "package-lock.json", "package.json", "styles.css", "tsconfig.json", "version-bump.mjs", "versions.json", "vitest.config.ts"]);
+const allowed = (f) => ROOT.has(f) || /^(src|tests|docs|scripts)\//.test(f);
+if (existsSync(".git")) {
+	for (const f of git("ls-files").split("\n").filter(Boolean)) check(allowed(f), `${f}: not a plugin file, keep it out of git`);
+	for (const f of new Set(git("log", "HEAD", "--name-only", "--format=").split("\n").filter(Boolean))) {
+		check(allowed(f), `${f}: not a plugin file, in git history`);
+	}
 }
 
 if (fails.length) {

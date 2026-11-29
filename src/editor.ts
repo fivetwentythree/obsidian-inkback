@@ -175,6 +175,7 @@ function paint(el: SVGPathElement, s: Pick<Stroke, "tool" | "style" | "shape" | 
 }
 
 export class InkLayer implements PluginValue, AnchorOwner {
+	private readonly pending = new Set<number>();
 	private readonly svg: SVGSVGElement;
 	private readonly hlSvg: SVGSVGElement;
 	private readonly gHl: SVGGElement;
@@ -279,11 +280,11 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	update(u: ViewUpdate): void {
 		const path = this.currentPath();
 		if (path !== this.path) {
-			window.setTimeout(() => this.refreshFile(), 0);
+			this.later(() => this.refreshFile());
 			return;
 		}
 		if (u.docChanged) {
-			const user = u.transactions.some((t) => t.isUserEvent("input") || t.isUserEvent("delete") || t.isUserEvent("move"));
+			const user = u.transactions.some((t) => t.isUserEvent("input") || t.isUserEvent("delete") || t.isUserEvent("move") || t.isUserEvent("undo") || t.isUserEvent("redo"));
 			if (!user && this.doc) this.afterExternalEdit(u, this.doc);
 			else for (const [id, p] of this.pos) this.pos.set(id, u.changes.mapPos(p, 1));
 			if (user && this.doc) {
@@ -294,7 +295,18 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		if (u.docChanged || u.geometryChanged || u.heightChanged || u.viewportChanged) this.scheduleRender();
 	}
 
+	/** Run after the current update cycle; cancelled if the view goes first. */
+	private later(fn: () => void): void {
+		const id = window.setTimeout(() => {
+			this.pending.delete(id);
+			fn();
+		}, 0);
+		this.pending.add(id);
+	}
+
 	destroy(): void {
+		for (const id of this.pending) window.clearTimeout(id);
+		this.pending.clear();
 		const sd = this.view.scrollDOM;
 		sd.removeEventListener("pointerdown", this.onDown, true);
 		sd.removeEventListener("pointermove", this.onMove, true);
@@ -355,9 +367,9 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			cur.spaces.length === spaces.length && cur.spaces.every((s, i) => s.id === spaces[i].id && s.pos === spaces[i].pos && s.height === spaces[i].height);
 		if (same) return;
 		// Never dispatch inside an update cycle.
-		window.setTimeout(() => {
+		this.later(() => {
 			if (this.view.state.field(spacesField, false)) this.view.dispatch({ effects: setSpaces.of(spaces) });
-		}, 0);
+		});
 	}
 
 	// -- AnchorOwner --------------------------------------------------------------------------

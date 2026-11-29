@@ -97,6 +97,8 @@ export interface ReviewMeta {
 	round?: number;
 	/** ISO time of the last explicit send. */
 	submittedAt?: string;
+	/** Keys another tool wrote inside `review`, kept as they are. */
+	extra?: Record<string, unknown>;
 }
 
 export interface InkFile {
@@ -193,6 +195,7 @@ const quant = (v: number, scale: number): number => Math.round(v * scale) + 0;
 
 const STROKE_KEYS = new Set(["id", "tool", "color", "size", "style", "anchor", "xy", "p", "points", "shape", "text", "char", "space", "round", "page"]);
 const SPACE_KEYS = new Set(["id", "after", "height"]);
+const REVIEW_KEYS = new Set(["round", "submittedAt"]);
 const FILE_KEYS = new Set(["version", "contentWidth", "strokes", "spaces", "pages", "review"]);
 
 function extras(raw: Record<string, unknown>, known: Set<string>): Record<string, unknown> | undefined {
@@ -344,6 +347,8 @@ export function parseInk(text: string | null | undefined): InkFile {
 		const rv: ReviewMeta = {};
 		if (isIndex(raw.review.round)) rv.round = raw.review.round;
 		if (typeof raw.review.submittedAt === "string") rv.submittedAt = raw.review.submittedAt;
+		const rex = extras(raw.review, REVIEW_KEYS);
+		if (rex) rv.extra = rex;
 		ink.review = rv;
 	}
 	const ex = extras(raw, FILE_KEYS);
@@ -428,10 +433,11 @@ export function serializeInk(ink: InkFile): string {
 			return o;
 		});
 	}
-	if (ink.review && (ink.review.round !== undefined || ink.review.submittedAt !== undefined)) {
+	if (ink.review && (ink.review.round !== undefined || ink.review.submittedAt !== undefined || ink.review.extra)) {
 		const rv: Record<string, unknown> = {};
 		if (ink.review.round !== undefined) rv.round = ink.review.round;
 		if (ink.review.submittedAt !== undefined) rv.submittedAt = ink.review.submittedAt;
+		if (ink.review.extra) for (const [k, v] of Object.entries(ink.review.extra)) if (!(k in rv)) rv[k] = v;
 		out.review = rv;
 	}
 	if (ink.extra) for (const [k, v] of Object.entries(ink.extra)) if (!(k in out)) out[k] = v;
