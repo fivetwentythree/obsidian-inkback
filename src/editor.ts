@@ -186,6 +186,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	private readonly els = new Map<string, { el: SVGPathElement; stroke: Stroke; transform: string }>();
 	private geo: Geometry = { left: 0, top: 0, width: 0, height: 0 };
 	private readonly resized: ResizeObserver;
+	private readonly children: MutationObserver;
 	/** The note is empty for a moment; anchors wait for its text. */
 	private blanked = false;
 	private origins = new Map<string, [number, number]>();
@@ -213,8 +214,20 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		sd.addEventListener("touchstart", this.onTouch, { capture: true, passive: false });
 		sd.addEventListener("touchmove", this.onTouch, { capture: true, passive: false });
 		// Things above the text (properties, a banner) can resize without CodeMirror reporting it.
+		// Obsidian puts them in .cm-sizer, beside the content container, so watch the sizer and its children.
 		this.resized = new ResizeObserver(() => this.scheduleRender());
-		this.resized.observe(view.contentDOM.parentElement ?? view.contentDOM);
+		const sizer = view.contentDOM.closest<HTMLElement>(".cm-sizer") ?? view.contentDOM.parentElement ?? view.contentDOM;
+		const watch = (): void => {
+			this.resized.disconnect();
+			this.resized.observe(sizer);
+			for (const child of Array.from(sizer.children)) this.resized.observe(child);
+		};
+		watch();
+		this.children = new MutationObserver(() => {
+			watch();
+			this.scheduleRender();
+		});
+		this.children.observe(sizer, { childList: true });
 		this.attach(this.currentPath());
 	}
 
@@ -287,6 +300,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		sd.removeEventListener("touchmove", this.onTouch, true);
 		if (this.frame) window.cancelAnimationFrame(this.frame);
 		this.resized.disconnect();
+		this.children.disconnect();
 		this.unsubscribe?.();
 		if (this.doc) {
 			if (this.host.store.isPending(this.doc)) void this.host.store.flush(this.doc);
