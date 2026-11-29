@@ -185,6 +185,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	private readonly pos = new Map<string, number>();
 	private readonly els = new Map<string, { el: SVGPathElement; stroke: Stroke; transform: string }>();
 	private geo: Geometry = { left: 0, top: 0, width: 0, height: 0 };
+	private readonly resized: ResizeObserver;
 	/** The note is empty for a moment; anchors wait for its text. */
 	private blanked = false;
 	private origins = new Map<string, [number, number]>();
@@ -211,6 +212,9 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		sd.addEventListener("lostpointercapture", this.onUp, true);
 		sd.addEventListener("touchstart", this.onTouch, { capture: true, passive: false });
 		sd.addEventListener("touchmove", this.onTouch, { capture: true, passive: false });
+		// Things above the text (properties, a banner) can resize without CodeMirror reporting it.
+		this.resized = new ResizeObserver(() => this.scheduleRender());
+		this.resized.observe(view.contentDOM.parentElement ?? view.contentDOM);
 		this.attach(this.currentPath());
 	}
 
@@ -282,6 +286,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		sd.removeEventListener("touchstart", this.onTouch, true);
 		sd.removeEventListener("touchmove", this.onTouch, true);
 		if (this.frame) window.cancelAnimationFrame(this.frame);
+		this.resized.disconnect();
 		this.unsubscribe?.();
 		if (this.doc) {
 			if (this.host.store.isPending(this.doc)) void this.host.store.flush(this.doc);
