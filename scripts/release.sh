@@ -4,6 +4,7 @@
 # GitHub release with main.js, manifest.json and styles.css attached.
 #
 #   scripts/release.sh 0.1.1
+#   NOTES="What changed." scripts/release.sh 0.1.1
 set -euo pipefail
 cd "$(dirname "$0")/.."
 v=${1:?usage: scripts/release.sh VERSION}
@@ -19,7 +20,7 @@ git add manifest.json versions.json package.json package-lock.json
 git diff --cached --quiet || git commit -q -m "Release $v"
 git tag -a "$v" -m "$v"
 git push -q origin HEAD "$v"
-gh release create "$v" main.js manifest.json styles.css --title "$v" --notes "Release $v."
+gh release create "$v" main.js manifest.json styles.css --title "$v" --notes "${NOTES:-Release $v.}"
 for f in main.js manifest.json styles.css; do
 	url="$(gh repo view --json url -q .url)/releases/download/$v/$f"
 	code=$(curl -s -o /dev/null -w '%{http_code}' -L "$url")
