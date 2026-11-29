@@ -7,6 +7,7 @@ import { HIGHLIGHTER_COLORS, PEN_COLORS, type ActiveTool, type EarlierRounds } f
 
 export interface ToolbarHost {
 	tool(): ActiveTool;
+	palette(): "pen" | "highlighter";
 	setTool(t: ActiveTool): void;
 	color(): { value: string; name: string };
 	setColor(value: string): void;
@@ -134,7 +135,7 @@ export class Toolbar {
 	}
 
 	private openPopover(): void {
-		const hl = this.host.tool() === "highlighter";
+		const hl = this.host.palette() === "highlighter";
 		const list = hl ? HIGHLIGHTER_COLORS : PEN_COLORS;
 		const cur = this.host.color().value;
 		const pop = this.el.createDiv({ cls: "inkback-popover", attr: { role: "menu" } });

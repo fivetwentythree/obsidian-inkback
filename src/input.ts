@@ -29,3 +29,10 @@ export function toolForPointer(e: PointerLike, tool: ActiveTool, fingerDraws: bo
 export function blocksTouch(touchType: string | undefined, fingerDraws: boolean): boolean {
 	return touchType === "stylus" || fingerDraws;
 }
+
+/** Which colour list the toolbar shows: the highlighter's while it was the last drawing tool. */
+export function paletteFor(tool: ActiveTool, lastDrawTool: "pen" | "highlighter"): "pen" | "highlighter" {
+	if (tool === "highlighter") return "highlighter";
+	if (tool === "pen") return "pen";
+	return lastDrawTool;
+}

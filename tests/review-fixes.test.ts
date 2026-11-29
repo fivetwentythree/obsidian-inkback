@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { charAnchorAt, charOrigin } from "../src/model";
-import { blocksTouch, toolForPointer } from "../src/input";
+import type { App } from "obsidian";
+import { charAnchorAt, charOrigin, parseInk } from "../src/model";
+import { blocksTouch, paletteFor, toolForPointer } from "../src/input";
+import { InkStore } from "../src/store";
+import { FakeVault } from "./obsidian-stub";
 
 describe("char anchors on new strokes", () => {
 	it("keeps the stroke where it was drawn while the word has not moved", () => {
@@ -50,5 +53,35 @@ describe("highlighter layer", () => {
 		const reading = readFileSync(new URL("../src/reading.ts", import.meta.url), "utf8");
 		expect(editor).toMatch(/inkback-layer inkback-under/);
 		expect(reading).toMatch(/inkback-under/);
+	});
+});
+
+describe("colour palette after the highlighter", () => {
+	it("keeps the highlighter palette on eraser, text and space", () => {
+		expect(paletteFor("eraser", "highlighter")).toBe("highlighter");
+		expect(paletteFor("text", "highlighter")).toBe("highlighter");
+		expect(paletteFor("space", "highlighter")).toBe("highlighter");
+		expect(paletteFor("highlighter", "pen")).toBe("highlighter");
+	});
+	it("uses the pen palette for the pen", () => {
+		expect(paletteFor("pen", "highlighter")).toBe("pen");
+		expect(paletteFor("eraser", "pen")).toBe("pen");
+	});
+});
+
+describe("damaged sidecar", () => {
+	it("keeps a .bak copy before the first save overwrites it", async () => {
+		const vault = new FakeVault();
+		const path = "Attachments/Ink/Plan.md.json";
+		vault.files.set(path, "{ not json");
+		const store = new InkStore({ vault } as unknown as App, () => "Attachments/Ink", () => 1000);
+		const doc = store.get("Plan.md");
+		await store.load(doc);
+		doc.ink.strokes.push(...parseInk(readFileSync(new URL("./fixtures/example.md.json", import.meta.url), "utf8")).strokes.slice(0, 1));
+		await store.flush(doc);
+		expect(vault.files.get(`${path}.bak`)).toBe("{ not json");
+		const saved = parseInk(vault.files.get(path) ?? "");
+		expect(saved.malformed).toBeUndefined();
+		expect(saved.strokes).toHaveLength(1);
 	});
 });

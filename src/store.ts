@@ -205,7 +205,8 @@ export class InkStore {
 				doc.ink = ink;
 				doc.base = parseInk(text);
 			}
-			doc.lastText = text;
+			// A damaged file is never "what we last saw", so the first save backs it up before writing.
+			doc.lastText = ink.malformed ? null : text;
 			doc.loaded = true;
 			doc.emit("load");
 		})();

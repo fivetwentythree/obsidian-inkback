@@ -2,7 +2,7 @@ import { MarkdownView, Notice, Platform, Plugin } from "obsidian";
 import type { EditorView, ViewPlugin } from "@codemirror/view";
 import { InkLayer, registerInk } from "./editor";
 import type { InkHost } from "./host";
-import { toolForPointer } from "./input";
+import { paletteFor, toolForPointer } from "./input";
 import { registerReading } from "./reading";
 import { applyLineEdit, approveEdit, drawRound, reviewState, type ReviewState } from "./review";
 import {
@@ -24,13 +24,14 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 	declare settings: InkbackSettings;
 	store!: InkStore;
 	private activeTool: ActiveTool = "text";
-	private lastDrawTool: InkTool = "pen";
+	private lastDrawTool: "pen" | "highlighter" = "pen";
 	private inkPlugin!: ViewPlugin<InkLayer>;
 	private readonly toolbars = new Map<MarkdownView, Toolbar>();
 
 	async onload(): Promise<void> {
 		this.settings = normalizeSettings(await this.loadData());
 		this.activeTool = Platform.isMobile ? "pen" : "text";
+		activeDocument.body.toggleClass("inkback-drawing", this.activeTool !== "text");
 		this.store = new InkStore(
 			this.app,
 			() => this.settings.inkFolder,
@@ -62,6 +63,7 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 	}
 
 	onunload(): void {
+		activeDocument.body.removeClass("inkback-drawing");
 		void this.store.flushAll();
 		for (const t of this.toolbars.values()) t.destroy();
 		this.toolbars.clear();
@@ -120,8 +122,12 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 		for (const tb of this.toolbars.values()) tb.sync();
 	}
 
+	palette(): "pen" | "highlighter" {
+		return paletteFor(this.activeTool, this.lastDrawTool);
+	}
+
 	private isHighlighting(): boolean {
-		return this.activeTool === "highlighter" || (this.activeTool !== "pen" && this.lastDrawTool === "highlighter");
+		return this.palette() === "highlighter";
 	}
 
 	earlierRounds(): EarlierRounds {
@@ -149,6 +155,8 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 		const doc = this.store.get(file.path);
 		await this.store.load(doc);
 		if (doc.ink.strokes.length === 0 && doc.ink.spaces.length === 0) {
+			// Erasing the last stroke is still a change to save.
+			if (this.store.isPending(doc)) await this.store.flush(doc);
 			new Notice("No ink on this note yet.");
 			return false;
 		}
