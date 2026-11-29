@@ -56,7 +56,7 @@ export class Toolbar {
 	};
 
 	constructor(private readonly view: MarkdownView, private readonly host: ToolbarHost) {
-		view.contentEl.addClass("inkback-host");
+		view.contentEl.addClasses(["inkback-host", "inkback-has-bar"]);
 		this.el = view.contentEl.createDiv({ cls: "inkback-toolbar", attr: { role: "toolbar", "aria-label": "Ink" } });
 		const tools = this.el.createDiv({ cls: "inkback-group" });
 		for (const t of TOOLS) {
@@ -165,12 +165,13 @@ export class Toolbar {
 
 	setVisible(v: boolean): void {
 		this.el.toggleClass("is-hidden", !v);
+		this.view.contentEl.toggleClass("inkback-has-bar", v);
 	}
 
 	destroy(): void {
 		this.closePopover();
 		window.clearTimeout(this.flashTimer);
 		this.el.remove();
-		this.view.contentEl.removeClass("inkback-host");
+		this.view.contentEl.removeClasses(["inkback-host", "inkback-has-bar"]);
 	}
 }

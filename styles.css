@@ -144,6 +144,17 @@ body.inkback-drawing .markdown-source-view .cm-scroller {
 
 .inkback-host {
 	position: relative;
+	--inkback-bar-room: calc(2 * var(--size-4-2) + 40px);
+}
+
+.is-mobile .inkback-host {
+	--inkback-bar-room: calc(2 * var(--size-4-2) + 46px);
+}
+
+/* Keep the first lines of the note clear of the toolbar. */
+.inkback-host.inkback-has-bar .markdown-source-view.mod-cm6 .cm-scroller,
+.inkback-host.inkback-has-bar .markdown-reading-view .markdown-preview-view {
+	padding-top: var(--inkback-bar-room);
 }
 
 .inkback-toolbar {
@@ -163,6 +174,18 @@ body.inkback-drawing .markdown-source-view .cm-scroller {
 	border-radius: var(--radius-l);
 	box-shadow: var(--shadow-s);
 	font-size: var(--font-ui-small);
+}
+
+/* Phones float the view header over the note: sit below it. */
+.is-phone.is-floating-nav .inkback-toolbar {
+	top: calc(var(--safe-area-inset-top, 0px) + var(--view-header-height) + var(--size-4-2));
+	right: var(--size-4-2);
+	max-width: calc(100% - 2 * var(--size-4-2));
+}
+
+.is-phone.is-floating-nav .inkback-host.inkback-has-bar .markdown-source-view.mod-cm6 .cm-scroller,
+.is-phone.is-floating-nav .inkback-host.inkback-has-bar .markdown-reading-view .markdown-preview-view {
+	padding-top: calc(var(--safe-area-inset-top, 0px) + var(--view-header-height) + var(--inkback-bar-room));
 }
 
 .inkback-toolbar.is-hidden {
@@ -185,6 +208,7 @@ body.inkback-drawing .markdown-source-view .cm-scroller {
 
 .inkback-toolbar .inkback-btn {
 	display: inline-flex;
+	flex: none;
 	align-items: center;
 	gap: 5px;
 	height: 30px;
@@ -323,6 +347,11 @@ body.inkback-drawing .markdown-source-view .cm-scroller {
 .is-mobile .inkback-toolbar .inkback-btn {
 	height: 36px;
 	min-width: 36px;
+	padding: 0 9px;
+}
+
+.inkback-group {
+	flex: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
