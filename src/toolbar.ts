@@ -124,7 +124,7 @@ export class Toolbar {
 		dot.toggleClass("is-ink", c.value === "ink");
 		if (c.value !== "ink") dot.setCssProps({ "--inkback-dot": c.value });
 		this.colorBtn.createSpan({ cls: "inkback-label", text: c.name });
-		this.colorBtn.setAttribute("aria-label", `Colour: ${c.name}`);
+		this.colorBtn.setAttribute("aria-label", `Color: ${c.name}`);
 		this.colorBtn.toggleClass("is-muted", !usesColor);
 		const r = this.host.earlierRounds();
 		const rl = this.roundsBtn.querySelector(".inkback-label");

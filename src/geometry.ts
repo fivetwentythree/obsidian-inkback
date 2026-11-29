@@ -57,6 +57,14 @@ export function dashArray(size: number): string {
 export function strokePath(s: Pick<Stroke, "tool" | "style" | "shape" | "size" | "points">, ox: number, oy: number, last = true): PathSpec {
 	if (s.points.length === 0) return { d: "", filled: false };
 	if (s.shape) return { d: polylinePath(s.points, ox, oy), filled: false };
+	const box = bbox(s.points);
+	if (s.tool === "pen" && Math.max(box.w, box.h) < s.size * 1.5) {
+		// A tap or a tiny flick (the dot of a question mark): tapers would erase it, so draw a dot.
+		const r = Math.max(1, s.size * (0.55 + 0.45 * Math.max(...s.points.map((p) => p[2]))));
+		const cx = box.x + box.w / 2 + ox;
+		const cy = box.y + box.h / 2 + oy;
+		return { d: `M${fmt(cx - r)},${fmt(cy)}a${fmt(r)},${fmt(r)} 0 1,0 ${fmt(2 * r)},0a${fmt(r)},${fmt(r)} 0 1,0 ${fmt(-2 * r)},0Z`, filled: true };
+	}
 	if (s.tool === "pen" && s.style !== "notes") {
 		return { d: curvePath(s.points, ox, oy), filled: false, dash: s.style === "dashed" || s.style === "dotted" ? dashArray(s.size) : undefined };
 	}

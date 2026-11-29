@@ -71,6 +71,8 @@ body.inkback-drawing .markdown-source-view .cm-scroller {
 .inkback-reading-space {
 	position: relative;
 	height: var(--inkback-space-h);
+	/* Inside a list item the band starts at the text column, as it does while editing. */
+	margin-left: var(--inkback-band-shift, 0);
 }
 
 .inkback-band-layer {

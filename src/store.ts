@@ -274,7 +274,8 @@ export class InkStore {
 		const doc = note === null ? undefined : this.docs.get(note);
 		if (!doc || !doc.loaded) return;
 		const text = await this.app.vault.read(file);
-		if (text === doc.lastText) return;
+		// An empty sidecar is a write still in flight (Sync creates the file, then fills it): wait for it.
+		if (text === doc.lastText || text.trim() === "") return;
 		const remote = parseInk(text);
 		if (remote.malformed) return;
 		doc.owner?.refreshAnchors(doc);

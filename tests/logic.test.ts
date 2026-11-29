@@ -124,3 +124,12 @@ describe("approve", () => {
 		expect(out).toBe("x\n\n## Review status\n- round 1 answered\n- [x] Approve and go forward\n");
 	});
 });
+
+describe("tiny pen strokes", () => {
+	it("draw a dot instead of tapering away", async () => {
+		const { strokePath } = await import("../src/geometry");
+		const p = strokePath({ tool: "pen", style: undefined, shape: undefined, size: 3, points: [[10, 10, 0.5], [10.5, 11, 0.6], [11, 11.5, 0.5]] } as never, 0, 0);
+		expect(p.filled).toBe(true);
+		expect(p.d).toMatch(/a[\d.]+,[\d.]+ 0 1,0/);
+	});
+});

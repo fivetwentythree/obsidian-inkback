@@ -39,7 +39,7 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 		const ink = registerInk(this);
 		this.inkPlugin = ink.plugin;
 		this.registerEditorExtension(ink.extension);
-		registerReading(this, (pp) => this.registerMarkdownPostProcessor(pp));
+		this.register(registerReading(this, (pp) => this.registerMarkdownPostProcessor(pp)));
 
 		const { vault, workspace, metadataCache } = this.app;
 		this.registerEvent(vault.on("modify", (f) => void this.store.onChange(f)));

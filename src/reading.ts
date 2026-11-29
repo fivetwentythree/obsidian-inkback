@@ -45,6 +45,7 @@ class InkSection extends MarkdownRenderChild {
 	}
 
 	onunload(): void {
+		live.delete(this);
 		this.observer?.disconnect();
 		if (this.frame) window.cancelAnimationFrame(this.frame);
 		this.clear();
@@ -98,8 +99,34 @@ class InkSection extends MarkdownRenderChild {
 			parent.appendChild(p);
 		};
 
-		const height = el.offsetHeight;
 		const span = L1 - L0 + 1;
+		const box = el.getBoundingClientRect();
+		// List items carry their line (counted from the section start); other lines are spread evenly.
+		const item = (ln: number): HTMLElement | null => el.querySelector<HTMLElement>(`li[data-line="${ln - L0}"]`);
+		const rowTop = (ln: number): number => {
+			const li = item(ln);
+			return li ? li.getBoundingClientRect().top - box.top : ((ln - L0) / span) * el.offsetHeight;
+		};
+		// Bands first: they push later list items down, and ink is placed after they are in.
+		const slots = spaceSlots(src, ink.spaces).filter((sl) => sl.line >= L0 && sl.line <= L1);
+		for (const { space, line } of slots) {
+			// Under its own list item, before any nested block (a reply callout, a sublist).
+			const li = item(line);
+			const band = createDiv({ cls: "inkback-reading-space" });
+			const host = li ?? el;
+			const nested = li ? Array.from(li.children).find((c) => c.matches("div, ul, ol, p, blockquote")) : undefined;
+			if (nested) host.insertBefore(band, nested);
+			else host.appendChild(band);
+			if (li) band.setCssProps({ "--inkback-band-shift": `${box.left - band.getBoundingClientRect().left}px` });
+			band.setCssProps({ "--inkback-space-h": `${space.height}px` });
+			const layer = svg("svg", "inkback-layer inkback-band-layer");
+			layer.classList.toggle("inkback-dim", mode === "dim");
+			layer.classList.toggle("inkback-hide", mode === "hide");
+			for (const s of ink.strokes) if (s.space === space.id) paint(layer, s, 0, 0);
+			band.appendChild(layer);
+			this.bands.push(band);
+		}
+
 		const inSection = ink.strokes.filter((s) => {
 			if (s.space) return false;
 			const [ln] = resolveAnchor(src, s.anchor.line, s.anchor.hash);
@@ -111,32 +138,29 @@ class InkSection extends MarkdownRenderChild {
 			layer.classList.toggle("inkback-hide", mode === "hide");
 			for (const s of inSection) {
 				const [ln] = resolveAnchor(src, s.anchor.line, s.anchor.hash);
-				paint(layer, s, 0, ((ln - L0) / span) * height);
+				paint(layer, s, 0, rowTop(ln));
 			}
 			el.addClass("inkback-section");
 			el.appendChild(layer);
 			this.layer = layer;
 		}
-
-		const slots = spaceSlots(src, ink.spaces).filter((sl) => sl.line >= L0 && sl.line <= L1);
-		for (const { space } of slots) {
-			const band = el.createDiv({ cls: "inkback-reading-space" });
-			band.setCssProps({ "--inkback-space-h": `${space.height}px` });
-			const layer = svg("svg", "inkback-layer inkback-band-layer");
-			layer.classList.toggle("inkback-dim", mode === "dim");
-			layer.classList.toggle("inkback-hide", mode === "hide");
-			for (const s of ink.strokes) if (s.space === space.id) paint(layer, s, 0, 0);
-			band.appendChild(layer);
-			this.bands.push(band);
-		}
 	}
 }
 
-/** Register the reading-view post processor. */
-export function registerReading(host: InkHost, add: (pp: (el: HTMLElement, ctx: MarkdownPostProcessorContext) => void) => void): void {
+/** Sections drawn by this load of the plugin. The view owns them, so the plugin unloads them itself when it goes. */
+const live = new Set<InkSection>();
+
+/** Register the reading-view post processor. Returns the teardown for the plugin's unload. */
+export function registerReading(host: InkHost, add: (pp: (el: HTMLElement, ctx: MarkdownPostProcessorContext) => void) => void): () => void {
 	add((el, ctx) => {
 		if (!ctx.sourcePath.endsWith(".md")) return;
 		const doc = host.store.get(ctx.sourcePath);
-		ctx.addChild(new InkSection(el, host, doc, ctx));
+		const section = new InkSection(el, host, doc, ctx);
+		live.add(section);
+		ctx.addChild(section);
 	});
+	return () => {
+		for (const s of [...live]) s.unload();
+		live.clear();
+	};
 }

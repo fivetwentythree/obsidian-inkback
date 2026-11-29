@@ -12,7 +12,7 @@
  * just before a save (`refreshAnchors`).
  */
 import { EditorView, Decoration, DecorationSet, PluginValue, ViewPlugin, ViewUpdate, WidgetType } from "@codemirror/view";
-import { Extension, RangeSetBuilder, StateEffect, StateField, Text } from "@codemirror/state";
+import { EditorState, Extension, RangeSetBuilder, StateEffect, StateField, Text } from "@codemirror/state";
 import { editorInfoField, setIcon, setTooltip } from "obsidian";
 import { spaceSlots } from "./blocks";
 import { bbox, hitsStroke, strokePath } from "./geometry";
@@ -26,6 +26,8 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const ERASER_RADIUS = 10;
 const GROW_ZONE = 40;
 const GROW_ROOM = 80;
+/** A new space starts small and grows as ink nears its bottom edge. */
+const SPACE_START_HEIGHT = 160;
 
 export function textLines(doc: Text): LineSource {
 	return { count: doc.lines, get: (i) => doc.line(i + 1).text };
@@ -139,6 +141,9 @@ interface Drawing {
 	erased: Set<string>;
 	lastX: number;
 	lastY: number;
+	/** Screen position of the layer when the points were taken. */
+	ox: number;
+	oy: number;
 }
 
 interface Measured {
@@ -180,6 +185,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	private readonly pos = new Map<string, number>();
 	private readonly els = new Map<string, { el: SVGPathElement; stroke: Stroke; transform: string }>();
 	private geo: Geometry = { left: 0, top: 0, width: 0, height: 0 };
+	/** The note is empty for a moment; anchors wait for its text. */
+	private blanked = false;
 	private origins = new Map<string, [number, number]>();
 	private spaceTops = new Map<string, [number, number]>();
 	private drawing: Drawing | null = null;
@@ -253,9 +260,11 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			window.setTimeout(() => this.refreshFile(), 0);
 			return;
 		}
-		if (u.docChanged && this.pos.size) {
-			for (const [id, p] of this.pos) this.pos.set(id, u.changes.mapPos(p, 1));
-			if (this.doc && u.transactions.some((t) => t.isUserEvent("input") || t.isUserEvent("delete") || t.isUserEvent("move"))) {
+		if (u.docChanged) {
+			const user = u.transactions.some((t) => t.isUserEvent("input") || t.isUserEvent("delete") || t.isUserEvent("move"));
+			if (!user && this.doc) this.afterExternalEdit(u, this.doc);
+			else for (const [id, p] of this.pos) this.pos.set(id, u.changes.mapPos(p, 1));
+			if (user && this.doc) {
 				this.doc.claim(this);
 				this.host.store.scheduleSave(this.doc);
 			}
@@ -329,8 +338,44 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	// -- AnchorOwner --------------------------------------------------------------------------
 
 	refreshAnchors(doc: InkDoc): void {
-		if (doc !== this.doc) return;
-		const text = this.view.state.doc;
+		if (doc !== this.doc || this.blanked) return;
+		this.anchorsFrom(doc, this.view.state);
+	}
+
+	/**
+	 * The note changed from outside (an agent reply, Sync, another device). Obsidian usually applies
+	 * a minimal diff, so a mapped position is kept when its line still reads the same; otherwise the
+	 * anchor is found again by line hash. A note that is empty for a moment (a write in flight) keeps
+	 * every anchor as it was until text comes back.
+	 */
+	private afterExternalEdit(u: ViewUpdate, doc: InkDoc): void {
+		const old = u.startState.doc;
+		const text = u.state.doc;
+		if (text.length === 0) {
+			if (!this.blanked) this.anchorsFrom(doc, u.startState);
+			this.blanked = true;
+			return;
+		}
+		const src = textLines(text);
+		const oldSpaces = u.startState.field(spacesField, false)?.spaces ?? [];
+		if (this.blanked) {
+			this.blanked = false;
+			for (const s of doc.ink.strokes) if (!s.space) this.pos.set(s.id, this.resolvePos(text, src, s.anchor));
+			this.pushSpaces(doc.ink.spaces.map((sp) => ({ id: sp.id, pos: sp.after === "end" ? null : this.resolvePos(text, src, sp.after), height: sp.height })));
+			return;
+		}
+		const follow = (p: number): number => {
+			const was = old.lineAt(Math.min(p, old.length));
+			const now = text.lineAt(Math.min(u.changes.mapPos(p, 1), text.length));
+			return now.text === was.text ? now.from : this.resolvePos(text, src, { line: was.number - 1, hash: hashLine(was.text) });
+		};
+		for (const [id, p] of this.pos) this.pos.set(id, follow(p));
+		if (oldSpaces.length) this.pushSpaces(oldSpaces.map((sp) => (sp.pos === null ? sp : { ...sp, pos: follow(sp.pos) })));
+	}
+
+	/** Write each stroke's and space's anchor from where it sits in `state`. */
+	private anchorsFrom(doc: InkDoc, state: EditorState): void {
+		const text = state.doc;
 		for (const s of doc.ink.strokes) {
 			const p = this.pos.get(s.id);
 			if (p === undefined || s.space) continue;
@@ -343,7 +388,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			}
 			s.anchor = { line: n, hash: hashLine(line.text) };
 		}
-		const field = this.view.state.field(spacesField, false);
+		const field = state.field(spacesField, false);
 		if (!field) return;
 		const byId = new Map(field.spaces.map((s) => [s.id, s]));
 		for (const sp of doc.ink.spaces) {
@@ -540,7 +585,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			return;
 		}
 		this.view.scrollDOM.setPointerCapture(e.pointerId);
-		this.drawing = { pointerId: e.pointerId, tool, points: [pt], erased: new Set(), lastX: pt[0], lastY: pt[1] };
+		const at = this.svg.getBoundingClientRect();
+		this.drawing = { pointerId: e.pointerId, tool, points: [pt], erased: new Set(), lastX: pt[0], lastY: pt[1], ox: at.left, oy: at.top };
 		if (tool === "eraser") this.eraseTo(pt[0], pt[1]);
 		this.queueLive();
 	};
@@ -555,6 +601,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		if (!d || e.pointerId !== d.pointerId) return;
 		e.preventDefault();
 		e.stopPropagation();
+		this.rebase(d);
 		const evs = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
 		for (const ev of evs.length ? evs : [e]) {
 			const pt = this.toLayer(ev);
@@ -575,6 +622,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		}
 		const d = this.drawing;
 		if (!d || e.pointerId !== d.pointerId) return;
+		this.rebase(d);
 		this.drawing = null;
 		if (this.view.scrollDOM.hasPointerCapture(e.pointerId)) this.view.scrollDOM.releasePointerCapture(e.pointerId);
 		this.live.setAttribute("d", "");
@@ -588,6 +636,26 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		if (e.type === "pointercancel" && d.points.length < 3) return;
 		this.commitStroke(d);
 	};
+
+	/**
+	 * The layer moved on screen while the pen was down (a reply or a synced edit landed above and the
+	 * editor kept the view still). The pen stayed over the same words, so the points taken so far
+	 * move with the layer's change.
+	 */
+	private rebase(d: Drawing): void {
+		const at = this.svg.getBoundingClientRect();
+		const dx = (d.ox - at.left) / (this.view.scaleX || 1);
+		const dy = (d.oy - at.top) / (this.view.scaleY || 1);
+		if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return;
+		for (const p of d.points) {
+			p[0] += dx;
+			p[1] += dy;
+		}
+		d.lastX += dx;
+		d.lastY += dy;
+		d.ox = at.left;
+		d.oy = at.top;
+	}
 
 	private applyGeometry(): void {
 		this.svg.setCssProps({
@@ -690,7 +758,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		if (!doc) return;
 		const text = this.view.state.doc;
 		const line = text.line(Math.min(Math.max(0, n), text.lines - 1) + 1);
-		const h = Math.round(Math.min(600, Math.max(160, this.view.scrollDOM.clientHeight / 3)));
+		const h = SPACE_START_HEIGHT;
 		doc.claim(this);
 		doc.addSpace({ id: newId(), after: { line: line.number - 1, hash: hashLine(line.text) }, height: h });
 	}
