@@ -1,0 +1,37 @@
+# AGENTS.md
+
+Notes for a coding agent working in this repository.
+
+## Layout
+
+| file | holds |
+|---|---|
+| `src/model.ts` | sidecar types, parse and serialize (v2, delta-encoded points), line hash, anchor resolution. Pure, no Obsidian imports. |
+| `src/blocks.ts` | drawing spaces as CodeMirror block widgets |
+| `src/merge.ts` | merging a sidecar changed on disk with the one in memory |
+| `src/review.ts` | review rounds from frontmatter, the approve checkbox edit. Pure. |
+| `src/geometry.ts` | stroke outlines (perfect-freehand) and SVG paths |
+| `src/store.ts` | one `InkDoc` per note: load, debounced save, flush, reload on `vault.on("modify")` |
+| `src/editor.ts` | the CodeMirror view plugin: SVG layer, pointer input, measure and render |
+| `src/reading.ts` | ink in reading view, one `MarkdownRenderChild` per section |
+| `src/toolbar.ts`, `styles.css` | the floating toolbar |
+| `src/main.ts` | plugin entry: settings, commands, tool routing, Send and Approve |
+
+## Rules that hold the design together
+
+- The sidecar format is shared with Pencil Layer and read by inkback's Python parser. Keep unknown keys on save, never rename a key, and add new keys only as optional ones. `tests/interop.test.ts` runs the real parser when `INKBACK_SRC` points at inkback's `src`.
+- Stroke coordinates are relative to the anchor line (x from the text column's left edge, y from the line top), so text edits move ink without rewriting points.
+- No `backdrop-filter` anywhere: Chromium on macOS ghosts it over translucent windows. The toolbar uses solid theme surfaces.
+- Build DOM with `createEl`/`createDiv`; no `innerHTML`. Register every listener through `registerEvent`, `registerDomEvent` or a teardown in `onunload`.
+- The bundle runs on mobile: no Node built-ins.
+- UI text is sentence case; `eslint-plugin-obsidianmd` enforces it.
+- Colours come from the Okabe-Ito set and always appear with their name.
+
+## Checks
+
+```sh
+npm run check                         # tsc, eslint, vitest, scripts/check-guidelines.mjs
+INKBACK_SRC=../inkback/src npm test   # adds the Python interop test
+```
+
+A change to drawing or layout also needs a look in a running Obsidian, light and dark theme, desktop and mobile layout (`app.emulateMobile(true)` in the developer console).
