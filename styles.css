@@ -1,0 +1,338 @@
+/* Inkback. Solid surfaces only, no frosted blur: it ghosts on transparent macOS windows. */
+
+.inkback-layer {
+	position: absolute;
+	left: var(--inkback-left, 0);
+	top: var(--inkback-top, 0);
+	width: var(--inkback-w, 100%);
+	height: var(--inkback-h, 100%);
+	overflow: visible;
+	pointer-events: none;
+	z-index: 3;
+	color: var(--text-normal);
+}
+
+.inkback-hl {
+	mix-blend-mode: multiply;
+	opacity: 0.45;
+}
+
+.theme-dark .inkback-hl {
+	mix-blend-mode: screen;
+	opacity: 0.4;
+}
+
+.inkback-live.inkback-live-hl,
+.inkback-hl-stroke {
+	opacity: 0.45;
+}
+
+.inkback-dim .inkback-earlier {
+	opacity: 0.28;
+}
+
+.inkback-hide .inkback-earlier {
+	display: none;
+}
+
+.inkback-erasing {
+	opacity: 0.2;
+}
+
+.inkback-eraser-ring {
+	fill: none;
+	stroke: var(--text-muted);
+	stroke-width: 1;
+	stroke-dasharray: 2 2;
+	display: none;
+}
+
+.inkback-eraser-ring.is-on {
+	display: inline;
+}
+
+body.inkback-drawing .markdown-source-view .cm-scroller {
+	cursor: crosshair;
+}
+
+/* Reading view */
+
+.inkback-section {
+	position: relative;
+}
+
+.inkback-reading-layer {
+	left: 0;
+	top: 0;
+	width: 100%;
+	height: 100%;
+}
+
+.inkback-reading-space {
+	position: relative;
+	height: var(--inkback-space-h);
+}
+
+.inkback-band-layer {
+	left: 0;
+	top: 0;
+	width: 100%;
+	height: 100%;
+}
+
+/* Drawing spaces */
+
+.inkback-space {
+	position: relative;
+	height: var(--inkback-space-h);
+	border-top: 1px dashed var(--background-modifier-border);
+	border-bottom: 1px dashed var(--background-modifier-border);
+	background-image: repeating-linear-gradient(
+		to bottom,
+		transparent 0,
+		transparent 31px,
+		var(--background-modifier-border) 31px,
+		var(--background-modifier-border) 32px
+	);
+	background-size: 100% 32px;
+	opacity: 1;
+}
+
+.inkback-space-ui {
+	position: absolute;
+	z-index: 4;
+}
+
+.inkback-space > .inkback-space-ui:not(.inkback-space-grip) {
+	top: 4px;
+	right: 4px;
+}
+
+.inkback-space-remove {
+	opacity: 0.55;
+}
+
+.inkback-space:hover .inkback-space-remove,
+.inkback-space-remove:focus-visible {
+	opacity: 1;
+}
+
+.inkback-space-grip {
+	left: 50%;
+	bottom: -6px;
+	width: 40px;
+	height: 12px;
+	margin-left: -20px;
+	cursor: ns-resize;
+	touch-action: none;
+}
+
+.inkback-space-grip::after {
+	content: "";
+	position: absolute;
+	left: 8px;
+	right: 8px;
+	top: 4px;
+	height: 4px;
+	border-radius: 2px;
+	background: var(--text-faint);
+}
+
+/* Toolbar */
+
+.inkback-host {
+	position: relative;
+}
+
+.inkback-toolbar {
+	position: absolute;
+	top: var(--size-4-2);
+	right: var(--size-4-4);
+	z-index: 20;
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-1);
+	max-width: calc(100% - 2 * var(--size-4-4));
+	padding: var(--size-4-1);
+	overflow-x: auto;
+	scrollbar-width: none;
+	background-color: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-l);
+	box-shadow: var(--shadow-s);
+	font-size: var(--font-ui-small);
+}
+
+.inkback-toolbar.is-hidden {
+	display: none;
+}
+
+.inkback-group {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+}
+
+.inkback-group + .inkback-btn,
+.inkback-btn + .inkback-group,
+.inkback-group + .inkback-group {
+	margin-left: var(--size-4-1);
+	padding-left: var(--size-4-1);
+	border-left: 1px solid var(--background-modifier-border);
+}
+
+.inkback-toolbar .inkback-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	height: 30px;
+	min-width: 30px;
+	padding: 0 7px;
+	border: none;
+	border-radius: var(--radius-s);
+	background-color: transparent;
+	box-shadow: none;
+	color: var(--text-muted);
+	white-space: nowrap;
+	cursor: var(--cursor);
+	transition:
+		transform 120ms ease-out,
+		background-color 120ms ease;
+}
+
+.inkback-toolbar .inkback-btn:hover {
+	background-color: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+
+.inkback-toolbar .inkback-btn:active {
+	transform: scale(0.96);
+}
+
+.inkback-toolbar .inkback-btn:focus-visible {
+	box-shadow: 0 0 0 2px var(--background-modifier-border-focus);
+}
+
+.inkback-toolbar .inkback-btn.is-active {
+	background-color: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.inkback-toolbar .inkback-btn:disabled {
+	opacity: 0.5;
+}
+
+.inkback-icon {
+	display: inline-flex;
+}
+
+.inkback-icon svg {
+	width: 16px;
+	height: 16px;
+}
+
+.inkback-btn.is-done {
+	color: var(--text-normal);
+	font-weight: var(--font-semibold);
+}
+
+.inkback-send {
+	color: var(--text-normal);
+}
+
+.inkback-dot {
+	display: inline-block;
+	flex: none;
+	width: 12px;
+	height: 12px;
+	border-radius: 50%;
+	background-color: var(--inkback-dot);
+	box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+.inkback-dot.is-ink {
+	background-color: var(--text-normal);
+}
+
+.inkback-color.is-muted {
+	opacity: 0.55;
+}
+
+.inkback-popover {
+	position: absolute;
+	top: calc(100% + 6px);
+	left: var(--inkback-pop-left, 0);
+	z-index: 21;
+	display: flex;
+	flex-direction: column;
+	min-width: 150px;
+	padding: var(--size-4-1);
+	background-color: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	box-shadow: var(--shadow-l);
+	transform-origin: top left;
+	animation: inkback-pop 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.inkback-toolbar:has(.inkback-popover) {
+	overflow: visible;
+}
+
+@keyframes inkback-pop {
+	from {
+		opacity: 0;
+		transform: scale(0.96);
+	}
+}
+
+.inkback-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	height: 30px;
+	padding: 0 8px;
+	border: none;
+	border-radius: var(--radius-s);
+	background-color: transparent;
+	box-shadow: none;
+	color: var(--text-normal);
+	text-align: left;
+}
+
+.inkback-row:hover {
+	background-color: var(--background-modifier-hover);
+}
+
+.inkback-row .inkback-label {
+	flex: 1;
+}
+
+.inkback-tick {
+	display: inline-flex;
+	width: 16px;
+}
+
+.inkback-tick svg {
+	width: 14px;
+	height: 14px;
+}
+
+.is-mobile .inkback-toolbar .inkback-btn {
+	height: 36px;
+	min-width: 36px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.inkback-toolbar .inkback-btn {
+		transition: none;
+	}
+
+	.inkback-toolbar .inkback-btn:active {
+		transform: none;
+	}
+
+	.inkback-popover {
+		animation: none;
+	}
+}

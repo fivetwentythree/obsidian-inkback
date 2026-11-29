@@ -1,0 +1,16 @@
+import type { InkbackSettings, InkTool } from "./settings";
+import type { ReviewState } from "./review";
+import type { InkStore } from "./store";
+
+/** What the editor and reading-view layers need from the plugin. */
+export interface InkHost {
+	readonly store: InkStore;
+	readonly settings: InkbackSettings;
+	/** The tool a pointer press draws with, or null when the press belongs to the editor. */
+	toolFor(e: PointerEvent): InkTool | null;
+	/** Whether a pencil press should be taken from the editor at all. */
+	inkEnabled(): boolean;
+	reviewFor(notePath: string): ReviewState;
+	/** Current tool after a space was inserted. */
+	afterSpaceInserted(): void;
+}
