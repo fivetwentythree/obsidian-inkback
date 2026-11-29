@@ -17,7 +17,8 @@ import { editorInfoField, setIcon, setTooltip } from "obsidian";
 import { spaceSlots } from "./blocks";
 import { bbox, hitsStroke, strokePath } from "./geometry";
 import type { InkHost } from "./host";
-import { Anchor, LineSource, Point, SPACE_MAX_HEIGHT, SPACE_MIN_HEIGHT, Space, Stroke, hashLine, newId, quantizePoints, resolveAnchor } from "./model";
+import { Anchor, CharAnchor, LineSource, Point, SPACE_MAX_HEIGHT, SPACE_MIN_HEIGHT, Space, Stroke, charAnchorAt, charOrigin, hashLine, newId, quantizePoints, resolveAnchor } from "./model";
+import { blocksTouch } from "./input";
 import { drawRound, isEarlierRound } from "./review";
 import type { InkTool } from "./settings";
 import type { AnchorOwner, ChangeReason, InkDoc } from "./store";
@@ -175,6 +176,7 @@ function paint(el: SVGPathElement, s: Pick<Stroke, "tool" | "style" | "shape" | 
 
 export class InkLayer implements PluginValue, AnchorOwner {
 	private readonly svg: SVGSVGElement;
+	private readonly hlSvg: SVGSVGElement;
 	private readonly gHl: SVGGElement;
 	private readonly gPen: SVGGElement;
 	private readonly live: SVGPathElement;
@@ -197,13 +199,16 @@ export class InkLayer implements PluginValue, AnchorOwner {
 
 	constructor(private readonly view: EditorView, private readonly host: InkHost) {
 		this.svg = svgEl("svg", "inkback-layer");
+		// Highlights sit under the text, like CodeMirror's selection layer, so the text stays crisp.
+		this.hlSvg = svgEl("svg", "inkback-layer inkback-under");
 		this.gHl = svgEl("g", "inkback-hl");
 		this.gPen = svgEl("g", "inkback-pen");
 		this.live = svgEl("path", "inkback-live");
 		this.eraserRing = svgEl("circle", "inkback-eraser-ring");
 		this.eraserRing.setAttribute("r", String(ERASER_RADIUS));
-		this.svg.append(this.gHl, this.gPen, this.live, this.eraserRing);
-		view.scrollDOM.appendChild(this.svg);
+		this.hlSvg.append(this.gHl);
+		this.svg.append(this.gPen, this.live, this.eraserRing);
+		view.scrollDOM.append(this.hlSvg, this.svg);
 
 		const sd = view.scrollDOM;
 		sd.addEventListener("pointerdown", this.onDown, true);
@@ -307,6 +312,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			this.doc.detach(this);
 		}
 		this.svg.remove();
+		this.hlSvg.remove();
 	}
 
 	// -- doc events ---------------------------------------------------------------------------
@@ -504,8 +510,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 								const cRect = view.contentDOM.getBoundingClientRect();
 								originX = cRect.left + (parseFloat(getComputedStyle(view.contentDOM).paddingLeft) || 0);
 							}
-							ox = (c.left - originX) / sx + s.char.dx;
-							oy = (c.top - view.documentTop) / sy + s.char.dy;
+							[ox, oy] = charOrigin(s.char, (c.left - originX) / sx, (c.top - view.documentTop) / sy);
 						}
 					}
 				}
@@ -519,18 +524,15 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		this.geo = m.geo;
 		this.origins = m.origins;
 		this.spaceTops = m.spaceTops;
-		this.svg.setCssProps({
-			"--inkback-left": `${m.geo.left}px`,
-			"--inkback-top": `${m.geo.top}px`,
-			"--inkback-w": `${m.geo.width}px`,
-			"--inkback-h": `${m.geo.height}px`,
-		});
+		this.applyGeometry();
 		const doc = this.doc;
 		const strokes = doc?.ink.strokes ?? [];
 		const review = this.path ? this.host.reviewFor(this.path) : { status: "" as const, round: 0 };
 		const mode = this.host.settings.earlierRounds;
-		this.svg.classList.toggle("inkback-dim", mode === "dim");
-		this.svg.classList.toggle("inkback-hide", mode === "hide");
+		for (const layer of [this.svg, this.hlSvg]) {
+			layer.classList.toggle("inkback-dim", mode === "dim");
+			layer.classList.toggle("inkback-hide", mode === "hide");
+		}
 		const keep = new Set<string>();
 		for (const s of strokes) {
 			const o = m.origins.get(s.id);
@@ -571,7 +573,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		if (!this.doc || !this.host.inkEnabled() || this.isUi(e.target)) return;
 		for (let i = 0; i < e.changedTouches.length; i++) {
 			const t = e.changedTouches[i] as Touch & { touchType?: string };
-			if (t.touchType === "stylus") {
+			if (blocksTouch(t.touchType, this.host.settings.fingerDraws)) {
 				if (e.cancelable) e.preventDefault();
 				return;
 			}
@@ -677,12 +679,14 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	}
 
 	private applyGeometry(): void {
-		this.svg.setCssProps({
+		const props = {
 			"--inkback-left": `${this.geo.left}px`,
 			"--inkback-top": `${this.geo.top}px`,
 			"--inkback-w": `${this.geo.width}px`,
 			"--inkback-h": `${this.geo.height}px`,
-		});
+		};
+		this.svg.setCssProps(props);
+		this.hlSvg.setCssProps(props);
 	}
 
 	private queueLive(): void {
@@ -699,6 +703,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 				return;
 			}
 			const s = this.liveStroke(d);
+			const under = d.tool === "highlighter";
+			if (under !== (this.live.parentNode === this.hlSvg)) (under ? this.hlSvg : this.svg).appendChild(this.live);
 			paint(this.live, s, 0, 0, false);
 			this.live.classList.toggle("inkback-live-hl", d.tool === "highlighter");
 		});
@@ -759,8 +765,27 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			points: quantizePoints(d.points.map(([x, y, p]) => [x, y - top, p])),
 			round,
 		};
+		const char = this.charUnder(line.from, line.to, box.x, cy, line.number - 1, top);
+		if (char) stroke.char = char;
 		this.pos.set(stroke.id, line.from);
 		doc.addStrokes([stroke]);
+	}
+
+	/**
+	 * The char at the stroke's left edge on the row it was drawn over, as a char anchor that leaves
+	 * the stroke where it is now. When the line later wraps differently, the stroke follows that char.
+	 */
+	private charUnder(from: number, to: number, x: number, y: number, line: number, lineTop: number): CharAnchor | null {
+		const view = this.view;
+		const sx = view.scaleX || 1;
+		const sy = view.scaleY || 1;
+		const cRect = view.contentDOM.getBoundingClientRect();
+		const originX = cRect.left + (parseFloat(getComputedStyle(view.contentDOM).paddingLeft) || 0);
+		const hit = view.posAtCoords({ x: originX + Math.max(0, x) * sx, y: view.documentTop + y * sy }, false);
+		const pos = Math.min(Math.max(hit, from), to);
+		const c = view.coordsAtPos(pos, 1);
+		if (!c) return null;
+		return charAnchorAt(line, pos - from, (c.left - originX) / sx, (c.top - view.documentTop) / sy, lineTop);
 	}
 
 	// -- spaces -------------------------------------------------------------------------------

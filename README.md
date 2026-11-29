@@ -22,7 +22,7 @@ With Obsidian Sync, turn on *Sync → All other file types* so the sidecars reac
 |---|---|
 | Text | normal editing; the pen does not draw |
 | Pen | pressure-sensitive stroke |
-| Highlighter | translucent stroke that blends with the text (multiply in light themes, screen in dark), so the text stays readable |
+| Highlighter | translucent stroke drawn under the text, so the text stays crisp |
 | Eraser | removes whole strokes it touches |
 | Add space | opens a blank band below the current line for drawing; drag the handle on its lower edge to resize |
 | Undo, Redo | ink only; text undo is unchanged |
@@ -65,6 +65,8 @@ The format is version 2 of the Pencil Layer sidecar, so existing Pencil Layer in
 
 `anchor.line` is the zero-based line at save time and `anchor.hash` an FNV-1a hash of its trimmed text, in base 36. When a note changes outside the editor, a stroke stays on its saved line if the hash still matches there, moves to the nearest line with the same hash otherwise, and is clamped into the note if no line matches. `xy` is in tenths of a pixel, x from the left edge of the text column and y from the top of the anchor line; the first point is absolute and the rest are deltas. `p` is pressure in hundredths, delta-encoded the same way.
 
+New strokes on a line also carry `char`: `{line, ch, dx, dy}`, the character under the stroke's left edge and the stroke's offset from that character's top-left, so the stroke follows the character when the line rewraps. Pencil Layer and inkback both read it.
+
 Two keys are added and are optional. `round` on a stroke records the review round it was drawn for, read from the note's `review_round` frontmatter. `review` records the last *Send*. Keys the plugin does not know are kept on save, so a sidecar written by another tool survives a round trip.
 
 ## With inkback
@@ -80,8 +82,8 @@ The plugin's side of that loop:
 
 ## Behaviour worth knowing
 
-- A stroke keeps the shape it was drawn with. If a line wraps differently on a narrower screen, the stroke still starts at its word, and a long one can run past the edge.
-- In reading view, ink is shown but not drawn. Switch to editing view to draw.
+- A stroke keeps the shape it was drawn with. When a line wraps differently, on a narrower screen for example, the stroke follows the character under its left edge, so a long stroke can run past the edge.
+- In reading view, ink is shown but not drawn, and it is placed by line rather than by character. Switch to editing view to draw.
 - An empty sidecar read in the middle of a sync is ignored rather than treated as "no ink".
 
 ## Build

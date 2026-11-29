@@ -2,6 +2,7 @@ import { MarkdownView, Notice, Platform, Plugin } from "obsidian";
 import type { EditorView, ViewPlugin } from "@codemirror/view";
 import { InkLayer, registerInk } from "./editor";
 import type { InkHost } from "./host";
+import { toolForPointer } from "./input";
 import { registerReading } from "./reading";
 import { applyLineEdit, approveEdit, drawRound, reviewState, type ReviewState } from "./review";
 import {
@@ -75,15 +76,7 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 	// -- InkHost ------------------------------------------------------------------------------
 
 	toolFor(e: PointerEvent): InkTool | null {
-		const t = this.activeTool;
-		if (e.pointerType === "pen") {
-			// The eraser end of a stylus reports button 5.
-			if (e.button === 5 || (e.buttons & 32) !== 0) return "eraser";
-			return t === "text" ? null : t;
-		}
-		if (t === "text") return null;
-		if (e.pointerType === "touch") return this.settings.fingerDraws ? t : null;
-		return e.button === 0 ? t : null;
+		return toolForPointer(e, this.activeTool, this.settings.fingerDraws);
 	}
 
 	inkEnabled(): boolean {

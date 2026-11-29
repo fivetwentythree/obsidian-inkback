@@ -53,6 +53,21 @@ export interface CharAnchor {
 	dy: number;
 }
 
+/**
+ * The char anchor that keeps a new stroke where it was drawn: the stroke's origin is the char's
+ * top-left plus (dx, dy), so it equals (0, lineTop) now and follows the char when the line rewraps.
+ * Coordinates are layer px: x from the text column's left edge, y from the document top.
+ */
+export function charAnchorAt(line: number, ch: number, charX: number, charY: number, lineTop: number): CharAnchor {
+	const r = (v: number): number => Math.round(v * 10) / 10 + 0;
+	return { line, ch, dx: r(-charX), dy: r(lineTop - charY) };
+}
+
+/** Origin of a char-anchored stroke, from where its char is drawn now. */
+export function charOrigin(c: CharAnchor, charX: number, charY: number): [number, number] {
+	return [charX + c.dx, charY + c.dy];
+}
+
 export interface Stroke {
 	id: string;
 	tool: Tool;

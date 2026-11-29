@@ -12,13 +12,21 @@
 	color: var(--text-normal);
 }
 
+/* Highlights draw under the text (CodeMirror's scroller and each reading section are stacking contexts). */
+.inkback-layer.inkback-under {
+	z-index: -1;
+}
+
+.inkback-section,
+.inkback-reading-space {
+	isolation: isolate;
+}
+
 .inkback-hl {
-	mix-blend-mode: multiply;
 	opacity: 0.45;
 }
 
 .theme-dark .inkback-hl {
-	mix-blend-mode: screen;
 	opacity: 0.4;
 }
 

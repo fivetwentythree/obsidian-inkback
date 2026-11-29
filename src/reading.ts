@@ -24,6 +24,7 @@ function svg<K extends keyof SVGElementTagNameMap>(tag: K, cls: string): SVGElem
 
 class InkSection extends MarkdownRenderChild {
 	private layer: SVGSVGElement | null = null;
+	private under: SVGSVGElement | null = null;
 	private bands: HTMLElement[] = [];
 	private observer: ResizeObserver | null = null;
 	private frame = 0;
@@ -62,6 +63,8 @@ class InkSection extends MarkdownRenderChild {
 	private clear(): void {
 		this.layer?.remove();
 		this.layer = null;
+		this.under?.remove();
+		this.under = null;
 		for (const b of this.bands) b.remove();
 		this.bands = [];
 	}
@@ -133,16 +136,21 @@ class InkSection extends MarkdownRenderChild {
 			return ln >= L0 && ln <= L1;
 		});
 		if (inSection.length) {
+			// Highlights in a layer under the text, pens over it.
+			const under = svg("svg", "inkback-layer inkback-reading-layer inkback-under");
 			const layer = svg("svg", "inkback-layer inkback-reading-layer");
-			layer.classList.toggle("inkback-dim", mode === "dim");
-			layer.classList.toggle("inkback-hide", mode === "hide");
+			for (const l of [under, layer]) {
+				l.classList.toggle("inkback-dim", mode === "dim");
+				l.classList.toggle("inkback-hide", mode === "hide");
+			}
 			for (const s of inSection) {
 				const [ln] = resolveAnchor(src, s.anchor.line, s.anchor.hash);
-				paint(layer, s, 0, rowTop(ln));
+				paint(s.tool === "highlighter" ? under : layer, s, 0, rowTop(ln));
 			}
 			el.addClass("inkback-section");
-			el.appendChild(layer);
+			el.append(under, layer);
 			this.layer = layer;
+			this.under = under;
 		}
 	}
 }

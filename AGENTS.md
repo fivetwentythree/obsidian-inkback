@@ -9,6 +9,7 @@ Notes for a coding agent working in this repository.
 | `src/model.ts` | sidecar types, parse and serialize (v2, delta-encoded points), line hash, anchor resolution. Pure, no Obsidian imports. |
 | `src/blocks.ts` | drawing spaces as CodeMirror block widgets |
 | `src/merge.ts` | merging a sidecar changed on disk with the one in memory |
+| `src/input.ts` | which tool a pointer gets, palm rejection, when a touch must not scroll. Pure. |
 | `src/review.ts` | review rounds from frontmatter, the approve checkbox edit. Pure. |
 | `src/geometry.ts` | stroke outlines (perfect-freehand) and SVG paths |
 | `src/store.ts` | one `InkDoc` per note: load, debounced save, flush, reload on `vault.on("modify")` |
@@ -21,6 +22,8 @@ Notes for a coding agent working in this repository.
 
 - The sidecar format is shared with Pencil Layer and read by inkback's Python parser. Keep unknown keys on save, never rename a key, and add new keys only as optional ones. `tests/interop.test.ts` runs the real parser when `INKBACK_SRC` points at inkback's `src`.
 - Stroke coordinates are relative to the anchor line (x from the text column's left edge, y from the line top), so text edits move ink without rewriting points.
+- New line strokes carry a `char` anchor (`charAnchorAt` in `src/model.ts`), so a stroke follows its word when the line rewraps.
+- Highlights draw in a layer under the text (`.inkback-under`, z-index -1 inside CodeMirror's scroller or an isolated reading section), never with a blend mode over it.
 - No `backdrop-filter` anywhere: Chromium on macOS ghosts it over translucent windows. The toolbar uses solid theme surfaces.
 - Build DOM with `createEl`/`createDiv`; no `innerHTML`. Register every listener through `registerEvent`, `registerDomEvent` or a teardown in `onunload`.
 - The bundle runs on mobile: no Node built-ins.
