@@ -15,6 +15,28 @@ import { isEarlierRound } from "./review";
 import type { InkDoc } from "./store";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+const CHAR_WIDTH_SAMPLE = "etaoin shrdlu cmfwyp vbgkqj xz 0123456789";
+
+let measureCtx: CanvasRenderingContext2D | null | undefined;
+
+function measureReadingCharWidth(cs: CSSStyleDeclaration, fontSize: number): number {
+	if (measureCtx === undefined) {
+		try {
+			const c = typeof createEl === "function" ? createEl("canvas") : null;
+			measureCtx = c && typeof c.getContext === "function" ? c.getContext("2d") : null;
+		} catch {
+			measureCtx = null;
+		}
+	}
+	if (measureCtx) {
+		const family = cs.fontFamily || "sans-serif";
+		const weight = cs.fontWeight || "400";
+		measureCtx.font = `${weight} ${fontSize}px ${family}`;
+		const w = measureCtx.measureText(CHAR_WIDTH_SAMPLE).width;
+		if (Number.isFinite(w) && w > 0) return w / CHAR_WIDTH_SAMPLE.length;
+	}
+	return 0;
+}
 
 function svg<K extends keyof SVGElementTagNameMap>(tag: K, cls: string): SVGElementTagNameMap[K] {
 	const el = activeDocument.createElementNS(SVG_NS, tag);
@@ -85,7 +107,7 @@ class InkSection extends MarkdownRenderChild {
 		const cs = getComputedStyle(el);
 		const fontSize = parseFloat(cs.fontSize) || 16;
 		const lineHeight = parseFloat(cs.lineHeight) || fontSize * 1.5;
-		const [kx, ky] = inkScale(ink.metrics, { fontSize, lineHeight, charWidth: 0 });
+		const [kx, ky] = inkScale(ink.metrics, { fontSize, lineHeight, charWidth: measureReadingCharWidth(cs, fontSize) });
 
 		const paint = (parent: SVGElement, s: (typeof ink.strokes)[number], ox: number, oy: number): void => {
 			const spec = strokePath(s, 0, 0);

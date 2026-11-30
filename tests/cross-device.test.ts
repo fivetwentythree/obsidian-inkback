@@ -403,6 +403,111 @@ describe("cross-device ink fidelity (iPad -> macOS)", () => {
 		expect(Math.abs(sIpad.points[0][1] - 10 * ky)).toBeLessThanOrEqual(0.2);
 		expect(m.dirty).toBe(true);
 	});
+
+	it("ignores CodeMirror heading-poisoned heightOracle metrics and keeps circled 'model is' + arrow + note locked on 'model is'", async () => {
+		const note = [
+			"more attention to the system prompt and closely follow the instructions given in the prompt",
+			"",
+			"Not all parts in a prompt are equal, model is much better at understanding the prompt at the beginning and the end.",
+			"",
+			"There is test to check this which is called a needle in the haystack, - a piece of information is being fed into different parts of the prompt and ask the model to find it",
+		].join("\n");
+
+		// iPad has a # Heading in viewport poisoning view.defaultCharacterWidth (14px) and defaultLineHeight (42px),
+		// while actual body typography is 16px / 24px / 7.5px!
+		const ipad = {
+			fontSize: 16,
+			lineHeight: 24,
+			charWidth: 7.5,
+			contentWidth: 560, // wraps line 2 after "prompt" so row 2 is short ("at the beginning and the end.")
+			oracleCharWidth: 14,
+			oracleLineHeight: 42,
+		};
+		// macOS has normal body line in viewport (no heading poisoning) and slightly wider body font
+		const macos = {
+			fontSize: 16,
+			lineHeight: 24,
+			charWidth: 7.8,
+			contentWidth: 700,
+			oracleCharWidth: 7.8,
+			oracleLineHeight: 24,
+		};
+
+		const vault = new AsyncFakeVault();
+		const hIpad = await createEditorHarness("Prompt.md", note, ipad, vault);
+		try {
+			const line2 = note.split("\n")[2];
+			const modelStart = line2.indexOf("model is");
+			const modelEnd = modelStart + "model is".length;
+			const modelBox = hIpad.wordBox(2, modelStart, modelEnd);
+
+			// Closed circle around "model is" whose top and bottom arcs dip 6px above/below Row 1
+			// (top pokes into blank line 1, bottom pokes past end of short Row 2!)
+			hIpad.drawStroke([
+				[modelBox.x + modelBox.w / 2, modelBox.y - 6],
+				[modelBox.x - 6, modelBox.y + modelBox.h / 2],
+				[modelBox.x + modelBox.w / 2, modelBox.y + modelBox.h + 6],
+				[modelBox.x + modelBox.w + 6, modelBox.y + modelBox.h / 2],
+				[modelBox.x + modelBox.w / 2 + 2, modelBox.y - 5],
+			]);
+			// Arrow starting on right edge of circle going up-right into blank line 1
+			const arrowStartX = modelBox.x + modelBox.w + 5;
+			const arrowStartY = modelBox.y + 4;
+			hIpad.drawStroke([
+				[arrowStartX, arrowStartY],
+				[arrowStartX + 35, modelBox.y - 10],
+			]);
+			// Handwritten note "this again something" beside arrow tip in blank space above line 2
+			hIpad.drawStroke([
+				[arrowStartX + 46, modelBox.y - 16],
+				[arrowStartX + 120, modelBox.y - 8],
+			]);
+			// Second row "I find hard to find" underneath
+			hIpad.drawStroke([
+				[arrowStartX + 60, modelBox.y + 18],
+				[arrowStartX + 150, modelBox.y + 28],
+			]);
+
+			const docIpad = hIpad.store.get("Prompt.md");
+			await hIpad.store.flush(docIpad);
+			// Recorded metrics must reflect BODY typography (7.5 / 24), NOT the heading-poisoned oracle (14 / 42)!
+			expect(docIpad.ink.metrics).toEqual({ fontSize: 16, lineHeight: 24, charWidth: 7.5 });
+
+			const [circleId, arrowId, row1Id, row2Id] = docIpad.ink.strokes.map((s) => s.id);
+			// Circle MUST be char-anchored to "model is" (not dropped by top/bottom arc extending outside Row 1)
+			expect(docIpad.ink.strokes[0].char).toBeDefined();
+
+			const ipadPts = [circleId, arrowId, row1Id, row2Id].map((id) => hIpad.renderedPoint(id, 0)!);
+			const hMac = await createEditorHarness("Prompt.md", note, macos, vault);
+			try {
+				const tf = hMac.renderedTransform(circleId)!;
+				// Scale on macOS must be ~1.04 (7.8 / 7.5), NOT 0.55!
+				expect(tf.kx).toBeCloseTo(macos.charWidth / ipad.charWidth, 2);
+				expect(tf.ky).toBeCloseTo(macos.lineHeight / ipad.lineHeight, 2);
+
+				// Circle MUST still enclose "model is" on macOS (never slide left onto "in a prompt"!)
+				const macModel = hMac.wordBox(2, modelStart, modelEnd);
+				const macCircle = hMac.renderedStrokeBox(circleId)!;
+				expect(macCircle.x).toBeLessThan(macModel.x);
+				expect(macCircle.x + macCircle.w).toBeGreaterThan(macModel.x + macModel.w);
+
+				// Entire cluster (circle + arrow + note rows) stays rigidly locked together!
+				const macPts = [circleId, arrowId, row1Id, row2Id].map((id) => hMac.renderedPoint(id, 0)!);
+				const kx = macos.charWidth / ipad.charWidth;
+				const ky = macos.lineHeight / ipad.lineHeight;
+				for (let i = 1; i < macPts.length; i++) {
+					const wantDx = (ipadPts[i][0] - ipadPts[0][0]) * kx;
+					const wantDy = (ipadPts[i][1] - ipadPts[0][1]) * ky;
+					expect(Math.abs(macPts[i][0] - macPts[0][0] - wantDx)).toBeLessThanOrEqual(0.5);
+					expect(Math.abs(macPts[i][1] - macPts[0][1] - wantDy)).toBeLessThanOrEqual(0.5);
+				}
+			} finally {
+				hMac.destroy();
+			}
+		} finally {
+			hIpad.destroy();
+		}
+	});
 });
 
 const arbDevicePair: fc.Arbitrary<[DeviceProfile, DeviceProfile]> = fc

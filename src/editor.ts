@@ -40,6 +40,28 @@ const SMALL_JOIN_PX = 14;
 const TOUCH_JOIN_PX = 6;
 const MARGIN_JOIN_X = 36;
 const MARGIN_LINE_Y = 30;
+const CHAR_WIDTH_SAMPLE = "etaoin shrdlu cmfwyp vbgkqj xz 0123456789";
+
+let measureCtx: CanvasRenderingContext2D | null | undefined;
+
+function measureBodyCharWidth(cs: CSSStyleDeclaration, fontSize: number): number {
+	if (measureCtx === undefined) {
+		try {
+			const c = typeof createEl === "function" ? createEl("canvas") : null;
+			measureCtx = c && typeof c.getContext === "function" ? c.getContext("2d") : null;
+		} catch {
+			measureCtx = null;
+		}
+	}
+	if (measureCtx) {
+		const family = cs.fontFamily || "sans-serif";
+		const weight = cs.fontWeight || "400";
+		measureCtx.font = `${weight} ${fontSize}px ${family}`;
+		const w = measureCtx.measureText(CHAR_WIDTH_SAMPLE).width;
+		if (Number.isFinite(w) && w > 0) return w / CHAR_WIDTH_SAMPLE.length;
+	}
+	return fontSize * 0.55;
+}
 
 export function textLines(doc: Text): LineSource {
 	return { count: doc.lines, get: (i) => doc.line(i + 1).text };
@@ -207,6 +229,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	/** Remote anchors that did not resolve "exact" against this note buffer yet (e.g. .json synced before .md). */
 	private readonly staleRemote = new Set<string>();
 	private readonly staleRemoteSpaces = new Set<string>();
+	/** Strokes authored in margins or as margin-reaching arrows, eligible for margin-note continuation joins. */
+	private readonly marginStrokes = new Set<string>();
 	private readonly els = new Map<string, { el: SVGPathElement; stroke: Stroke; transform: string }>();
 	private geo: Geometry = { left: 0, top: 0, width: 0, height: 0 };
 	private readonly resized: ResizeObserver;
@@ -290,6 +314,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		this.pos.clear();
 		this.staleRemote.clear();
 		this.staleRemoteSpaces.clear();
+		this.marginStrokes.clear();
 		for (const { el } of this.els.values()) el.remove();
 		this.els.clear();
 		this.pushSpaces([]);
@@ -378,6 +403,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			if (!live.has(id)) {
 				this.pos.delete(id);
 				this.staleRemote.delete(id);
+				this.marginStrokes.delete(id);
 			}
 		}
 		for (const s of doc.ink.strokes) {
@@ -667,11 +693,18 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		return out;
 	}
 
+	/**
+	 * Measure body typography directly from `.cm-content` CSS + Canvas 2D text metrics.
+	 * Avoids CodeMirror's `defaultCharacterWidth`/`defaultLineHeight`, which sample the first short
+	 * line in the viewport and get poisoned whenever a `# Heading` scrolls into view.
+	 */
 	private readMetrics(view: EditorView): Metrics {
 		const cs = getComputedStyle(view.contentDOM);
 		const fontSize = parseFloat(cs.fontSize) || 16;
-		const lineHeight = view.defaultLineHeight || parseFloat(cs.lineHeight) || fontSize * 1.5;
-		const charWidth = view.defaultCharacterWidth || fontSize * 0.55;
+		const rawLh = parseFloat(cs.lineHeight);
+		const scrollLh = Number.isFinite(rawLh) && rawLh > 0 ? rawLh : parseFloat(getComputedStyle(view.scrollDOM).lineHeight);
+		const lineHeight = Number.isFinite(scrollLh) && scrollLh > 0 ? scrollLh : fontSize * 1.5;
+		const charWidth = measureBodyCharWidth(cs, fontSize);
 		return {
 			fontSize: Math.round(fontSize * 100) / 100,
 			lineHeight: Math.round(lineHeight * 100) / 100,
@@ -1013,6 +1046,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		}
 
 		const box = bbox(d.points);
+		const cx = box.x + box.w / 2;
 		const cy = Math.max(0, box.y + box.h / 2);
 		const midBlk = view.lineBlockAtHeight(cy);
 		const midLine = text.lineAt(Math.min(midBlk.from, text.length));
@@ -1020,9 +1054,12 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const pEnd = d.points[d.points.length - 1];
 		const startHit = this.textHitAt(pStart[0], pStart[1], originX, sx, sy, tolX, TEXT_TOL_Y);
 		const endHit = this.textHitAt(pEnd[0], pEnd[1], originX, sx, sy, tolX, TEXT_TOL_Y);
+		const centerHit = this.textHitAt(cx, cy, originX, sx, sy, tolX, MARGIN_TOL);
+		const centerOnMid = centerHit !== null && centerHit >= midLine.from && centerHit <= midLine.to;
 		const overMid = this.overTextSummary(d.points, midLine.from, midLine.to, originX, sx, sy, tolX);
-		const isMargin = overMid.onMidLine === 0 && overMid.fraction < 0.5;
-		const reachesMargin = (startHit === null) !== (endHit === null);
+		const isClosedLoop = Math.hypot(pEnd[0] - pStart[0], pEnd[1] - pStart[1]) <= Math.max(box.w, box.h) * 0.5 && Math.min(box.w, box.h) >= 8;
+		const isMargin = !centerOnMid && overMid.onMidLine === 0 && overMid.fraction < 0.5;
+		const reachesMargin = !isClosedLoop && (startHit === null) !== (endHit === null);
 
 		if (base.tool === "pen") {
 			const related = this.findRelatedStroke(doc, d.points, box, isMargin, round, scale, curMetrics);
@@ -1038,11 +1075,12 @@ export class InkLayer implements PluginValue, AnchorOwner {
 					round,
 				};
 				const entry: StrokePos = { linePos: line.from };
-				// Keep every stroke in a cluster in one rigid frame: over-text companions share `char`; margin/arrows stay line-anchored.
-				if (related.stroke.char && !isMargin && !reachesMargin) {
+				// Every stroke in a joined cluster shares the exact same rigid coordinate frame.
+				if (related.stroke.char) {
 					stroke.char = { ...related.stroke.char };
 					entry.charPos = related.pos.charPos;
 				}
+				if (isMargin || reachesMargin) this.marginStrokes.add(stroke.id);
 				this.pos.set(stroke.id, entry);
 				doc.addStrokes([stroke]);
 				return;
@@ -1051,8 +1089,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 
 		// A single cross-line stroke spanning between text and margin anchors to its text-side end.
 		let anchorY = cy;
-		if (!isMargin && startHit !== null && endHit === null) anchorY = Math.max(0, pStart[1]);
-		else if (!isMargin && startHit === null && endHit !== null) anchorY = Math.max(0, pEnd[1]);
+		if (!isMargin && reachesMargin && startHit !== null && endHit === null) anchorY = Math.max(0, pStart[1]);
+		else if (!isMargin && reachesMargin && startHit === null && endHit !== null) anchorY = Math.max(0, pEnd[1]);
 		const blk = view.lineBlockAtHeight(anchorY);
 		const line = text.lineAt(Math.min(blk.from, text.length));
 		const top = view.lineBlockAt(line.from).top;
@@ -1065,8 +1103,10 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			round,
 		};
 		const entry: StrokePos = { linePos: line.from };
-		if (!isMargin && !reachesMargin) {
-			const charHit = this.charUnder(line.from, line.to, box, cy, line.number - 1, top, originX, sx, sy, tolX, kx, ky);
+		if (isMargin || reachesMargin) {
+			this.marginStrokes.add(stroke.id);
+		} else {
+			const charHit = this.charUnder(line.from, line.to, box, cy, line.number - 1, top, originX, sx, sy, tolX, kx, ky, centerOnMid ? centerHit : null);
 			if (charHit) {
 				stroke.char = charHit.char;
 				entry.charPos = charHit.charPos;
@@ -1224,7 +1264,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			if (dx <= touchJoin && dy <= touchJoin && strokesTouch(points, 0, 0, s.points, o[0], o[1], touchJoin, kx, ky)) {
 				return { stroke: s, pos };
 			}
-			if (isMargin && !s.char && dx <= marginJoinX && dy <= marginLineY) {
+			if (isMargin && (!s.char || this.marginStrokes.has(s.id)) && dx <= marginJoinX && dy <= marginLineY) {
 				return { stroke: s, pos };
 			}
 		}
@@ -1248,11 +1288,12 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		tolX: number,
 		kx: number,
 		ky: number,
+		fallbackPos: number | null,
 	): { char: CharAnchor; charPos: number } | null {
 		if (from === to) return null;
 		if (box.x + box.w <= 0 || (this.geo.width > 0 && box.x >= this.geo.width)) return null;
 		if (box.x < -tolX && box.x + box.w / 2 < 0) return null;
-		const hit = this.textHitAt(Math.max(0, box.x), y, originX, sx, sy, tolX, TEXT_TOL_Y);
+		const hit = this.textHitAt(Math.max(0, box.x), y, originX, sx, sy, tolX, MARGIN_TOL) ?? fallbackPos;
 		if (hit === null) return null;
 		const pos = Math.min(Math.max(hit, from), to);
 		const c = this.view.coordsAtPos(pos, 1);

@@ -22,6 +22,9 @@ export interface DeviceProfile {
 	lineHeight: number;
 	charWidth: number;
 	contentWidth: number;
+	/** Optional poisoned CodeMirror heightOracle metrics (e.g. when a # Heading is the first short line in viewport). */
+	oracleCharWidth?: number;
+	oracleLineHeight?: number;
 }
 
 export const IPAD_PROFILE: DeviceProfile = {
@@ -142,10 +145,34 @@ class FakeEl {
 }
 
 let globalsInstalled = false;
+const fontCharWidthByFamily = new Map<string, number>();
+
 export function installFakeDomGlobals(): void {
 	if (globalsInstalled) return;
 	globalsInstalled = true;
 	const g = globalThis as Record<string, unknown>;
+	const makeEl = (tag: string) => {
+		if (tag !== "canvas") return new FakeEl(tag);
+		let font = "400 16px sans-serif";
+		const ctx = {
+			get font() {
+				return font;
+			},
+			set font(v: string) {
+				font = v;
+			},
+			measureText(text: string) {
+				for (const [fam, cw] of fontCharWidthByFamily) {
+					if (font.includes(fam)) return { width: text.length * cw };
+				}
+				const m = /([\d.]+)px/.exec(font);
+				const fs = m ? Number(m[1]) : 16;
+				return { width: text.length * fs * 0.55 };
+			},
+		};
+		return { getContext: () => ctx };
+	};
+	g.createEl = makeEl;
 	g.activeDocument = {
 		createElementNS: (_ns: string, tag: string) => new FakeEl(tag),
 	};
@@ -168,6 +195,8 @@ export function installFakeDomGlobals(): void {
 		paddingRight: "0",
 		fontSize: `${el?.fontSizePx ?? 16}px`,
 		lineHeight: `${el?.lineHeightPx ?? ROW_H}px`,
+		fontWeight: "400",
+		fontFamily: el?.attrs.get("data-font-family") ?? "sans-serif",
 	});
 	if (typeof g.Element === "undefined") g.Element = FakeEl;
 }
@@ -254,11 +283,16 @@ export async function createEditorHarness(
 					lineHeight: widthOrProfile.lineHeight ?? ROW_H,
 					charWidth: widthOrProfile.charWidth ?? CHAR_W,
 					contentWidth: widthOrProfile.contentWidth ?? 500,
+					oracleCharWidth: widthOrProfile.oracleCharWidth,
+					oracleLineHeight: widthOrProfile.oracleLineHeight,
 				};
 
 	let docTop = 0;
 	const scrollDOM = new FakeEl("div", "cm-scroller");
 	const contentDOM = new FakeEl("div", "cm-content");
+	const fontTag = `HarnessFont_${Math.random().toString(36).slice(2, 10)}`;
+	contentDOM.setAttribute("data-font-family", fontTag);
+	fontCharWidthByFamily.set(fontTag, prof.charWidth);
 	scrollDOM.append(contentDOM);
 
 	const computeLayout = (): LineLayout[] => {
@@ -282,6 +316,7 @@ export async function createEditorHarness(
 		contentDOM.clientWidth = prof.contentWidth;
 		contentDOM.fontSizePx = prof.fontSize;
 		contentDOM.lineHeightPx = prof.lineHeight;
+		fontCharWidthByFamily.set(fontTag, prof.charWidth);
 		contentDOM.rect = { left: 0, top: docTop, right: prof.contentWidth, bottom: docTop + totalH, width: prof.contentWidth, height: totalH };
 		for (const ch of scrollDOM.children) {
 			if (ch.tag === "svg") {
@@ -313,10 +348,10 @@ export async function createEditorHarness(
 		scaleX: 1,
 		scaleY: 1,
 		get defaultCharacterWidth() {
-			return prof.charWidth;
+			return prof.oracleCharWidth ?? prof.charWidth;
 		},
 		get defaultLineHeight() {
-			return prof.lineHeight;
+			return prof.oracleLineHeight ?? prof.lineHeight;
 		},
 		get documentTop() {
 			return docTop;
