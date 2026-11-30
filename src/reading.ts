@@ -17,25 +17,35 @@ import type { InkDoc } from "./store";
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHAR_WIDTH_SAMPLE = "etaoin shrdlu cmfwyp vbgkqj xz 0123456789";
 
-let measureCtx: CanvasRenderingContext2D | null | undefined;
+const readingCharWidthCache = new Map<string, number>();
 
-function measureReadingCharWidth(cs: CSSStyleDeclaration, fontSize: number): number {
-	if (measureCtx === undefined) {
+function measureReadingCharWidth(host: HTMLElement, cs: CSSStyleDeclaration, fontSize: number): number {
+	const family = cs.fontFamily || "sans-serif";
+	const weight = cs.fontWeight || "400";
+	const spacing = cs.letterSpacing || "normal";
+	const key = `${family}|${fontSize}|${weight}|${spacing}`;
+	const hit = readingCharWidthCache.get(key);
+	if (hit !== undefined) return hit;
+	let measured = 0;
+	if (typeof createSpan === "function") {
+		const probe = createSpan({ cls: "inkback-measure", text: CHAR_WIDTH_SAMPLE });
+		probe.setCssProps({
+			"--inkback-m-ff": family,
+			"--inkback-m-fs": `${fontSize}px`,
+			"--inkback-m-fw": weight,
+			"--inkback-m-ls": spacing,
+		});
 		try {
-			const c = typeof createEl === "function" ? createEl("canvas") : null;
-			measureCtx = c && typeof c.getContext === "function" ? c.getContext("2d") : null;
-		} catch {
-			measureCtx = null;
+			host.appendChild(probe);
+			const w = probe.getBoundingClientRect().width;
+			if (Number.isFinite(w) && w > 0) measured = w / CHAR_WIDTH_SAMPLE.length;
+		} finally {
+			probe.remove();
 		}
 	}
-	if (measureCtx) {
-		const family = cs.fontFamily || "sans-serif";
-		const weight = cs.fontWeight || "400";
-		measureCtx.font = `${weight} ${fontSize}px ${family}`;
-		const w = measureCtx.measureText(CHAR_WIDTH_SAMPLE).width;
-		if (Number.isFinite(w) && w > 0) return w / CHAR_WIDTH_SAMPLE.length;
-	}
-	return 0;
+	if (readingCharWidthCache.size >= 32) readingCharWidthCache.clear();
+	readingCharWidthCache.set(key, measured);
+	return measured;
 }
 
 function svg<K extends keyof SVGElementTagNameMap>(tag: K, cls: string): SVGElementTagNameMap[K] {
@@ -107,7 +117,7 @@ class InkSection extends MarkdownRenderChild {
 		const cs = getComputedStyle(el);
 		const fontSize = parseFloat(cs.fontSize) || 16;
 		const lineHeight = parseFloat(cs.lineHeight) || fontSize * 1.5;
-		const [kx, ky] = inkScale(ink.metrics, { fontSize, lineHeight, charWidth: measureReadingCharWidth(cs, fontSize) });
+		const [kx, ky] = inkScale(ink.metrics, { fontSize, lineHeight, charWidth: measureReadingCharWidth(el, cs, fontSize) });
 
 		const paint = (parent: SVGElement, s: (typeof ink.strokes)[number], ox: number, oy: number): void => {
 			const spec = strokePath(s, 0, 0);

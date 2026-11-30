@@ -508,6 +508,286 @@ describe("cross-device ink fidelity (iPad -> macOS)", () => {
 			hIpad.destroy();
 		}
 	});
+
+	it("anchors SVG layer to centered .cm-line under Readable line length (skipping hidden frontmatter lines)", async () => {
+		const note = "ok this is a new one.Lets see how this woks now\n\n\n\n";
+		const ipad: DeviceProfile = {
+			fontSize: 16,
+			lineHeight: 24,
+			charWidth: 7.5,
+			contentWidth: 700,
+			paneWidth: 850,
+			hiddenLeadingLines: 3,
+			linePadLeft: 2,
+		};
+		const macos: DeviceProfile = {
+			fontSize: 22,
+			lineHeight: 33,
+			charWidth: 10.35,
+			contentWidth: 700,
+			paneWidth: 1335,
+			hiddenLeadingLines: 3,
+			linePadLeft: 2,
+		};
+		const vault = new AsyncFakeVault();
+		const hIpad = await createEditorHarness("Readable.md", note, ipad, vault);
+		try {
+			const howStart = note.indexOf("how");
+			const howEnd = howStart + "how".length;
+			const okIpad = hIpad.charCoords(0, 0);
+			const howIpad = hIpad.wordBox(0, howStart, howEnd);
+
+			// Circle around "how"
+			hIpad.drawStroke([
+				[howIpad.x - 5, howIpad.y - 6],
+				[howIpad.x + howIpad.w + 5, howIpad.y - 6],
+				[howIpad.x + howIpad.w + 5, howIpad.y + howIpad.h + 6],
+				[howIpad.x - 5, howIpad.y + howIpad.h + 6],
+				[howIpad.x - 4, howIpad.y - 5],
+			]);
+			// Separate unjoined standalone note far below (so char === undefined) aligned horizontally under "this woks"
+			const noteX = howIpad.x + 120;
+			const noteY = howIpad.y + 80;
+			hIpad.drawStroke([
+				[noteX, noteY],
+				[noteX + 60, noteY + 12],
+			]);
+
+			const docIpad = hIpad.store.get("Readable.md");
+			await hIpad.store.flush(docIpad);
+			// Layer must sit at the centered text column, not the full-width .cm-content edge!
+			expect(hIpad.svgLeft()).toBeCloseTo(okIpad.x, 1);
+			expect(docIpad.ink.contentWidth).toBe(700);
+			const [circle, standalone] = docIpad.ink.strokes;
+			expect(circle.char).toBeDefined();
+			expect(standalone.char).toBeUndefined();
+			// dx must measure from 'o' of "ok" (~225px), never including the +75px Readable-line-length margin!
+			expect(Math.abs(circle.char!.dx)).toBeLessThan(240);
+
+			const ipadRelX = hIpad.screenPoint(standalone.id, 0)![0] - okIpad.x;
+			const ipadRelY = hIpad.screenPoint(standalone.id, 0)![1] - okIpad.y;
+
+			const hMac = await createEditorHarness("Readable.md", note, macos, vault);
+			try {
+				const okMac = hMac.charCoords(0, 0);
+				expect(hMac.svgLeft()).toBeCloseTo(okMac.x, 1);
+				const kx = macos.charWidth / ipad.charWidth;
+				const ky = macos.lineHeight / ipad.lineHeight;
+
+				// Circle encloses "how" at macOS scale
+				const howMac = hMac.wordBox(0, howStart, howEnd);
+				const macCircle = hMac.screenStrokeBox(circle.id)!;
+				expect(macCircle.x).toBeLessThan(howMac.x);
+				expect(macCircle.x + macCircle.w).toBeGreaterThan(howMac.x + howMac.w);
+
+				// Standalone non-char stroke stays at exact scaled offset from 'o' of "ok" (zero -242px centering shift!)
+				const macPt = hMac.screenPoint(standalone.id, 0)!;
+				expect(Math.abs(macPt[0] - okMac.x - ipadRelX * kx)).toBeLessThanOrEqual(1);
+				expect(Math.abs(macPt[1] - okMac.y - ipadRelY * ky)).toBeLessThanOrEqual(1);
+			} finally {
+				hMac.destroy();
+			}
+		} finally {
+			hIpad.destroy();
+		}
+	});
+
+	it("chains J-arrow grazing line bottom + following 'if this / is fine' into the circle's rigid char frame", async () => {
+		// Exact layout of Make Ink Great.md: single last line with no trailing blank lines underneath!
+		const note = "ok this is a new one.Lets see how this woks now";
+		const ipad: DeviceProfile = {
+			fontSize: 16,
+			lineHeight: 24,
+			charWidth: 7.97,
+			contentWidth: 700,
+			paneWidth: 850,
+		};
+		const macos: DeviceProfile = {
+			fontSize: 22,
+			lineHeight: 33,
+			charWidth: 11.0,
+			contentWidth: 700,
+			paneWidth: 1335,
+		};
+		const vault = new AsyncFakeVault();
+		const hIpad = await createEditorHarness("Make Ink Great.md", note, ipad, vault);
+		try {
+			const howStart = note.indexOf("how");
+			const howEnd = howStart + "how".length;
+			const howBox = hIpad.wordBox(0, howStart, howEnd);
+
+			// 1. Circle around "how"
+			hIpad.drawStroke([
+				[howBox.x + howBox.w + 8, howBox.y],
+				[howBox.x - 10, howBox.y - 8],
+				[howBox.x - 12, howBox.y + howBox.h + 8],
+				[howBox.x + howBox.w + 10, howBox.y + howBox.h + 8],
+				[howBox.x + howBox.w + 4, howBox.y - 6],
+			]);
+			// 2. J-arrow starting just below line bottom (y=26.5 -> startHit === null),
+			//    dipping up to y=23 (grazing line 0 bottom -> overMid.onMidLine >= 1),
+			//    then sweeping down into blank space to y=56 -> endHit === null!
+			const ax = howBox.x + howBox.w / 2;
+			hIpad.drawStroke([
+				[ax, howBox.y + howBox.h + 2.5],
+				[ax - 2, howBox.y + howBox.h - 1],
+				[ax + 2, howBox.y + howBox.h + 15],
+				[ax + 12, howBox.y + howBox.h + 32],
+				[ax + 17, howBox.y + howBox.h + 27],
+			]);
+			// 3. "i" of "if" 20px right of arrow tip
+			const ix = ax + 37;
+			hIpad.drawStroke([
+				[ix, howBox.y + howBox.h + 22],
+				[ix + 1, howBox.y + howBox.h + 35],
+			]);
+			// 4. "f" and "this" continuing right
+			hIpad.drawStroke([
+				[ix + 12, howBox.y + howBox.h + 15],
+				[ix + 18, howBox.y + howBox.h + 45],
+			]);
+			hIpad.drawStroke([
+				[ix + 38, howBox.y + howBox.h + 18],
+				[ix + 78, howBox.y + howBox.h + 32],
+			]);
+			// 5. "is fine" on row below
+			hIpad.drawStroke([
+				[ix + 45, howBox.y + howBox.h + 46],
+				[ix + 95, howBox.y + howBox.h + 58],
+			]);
+
+			const docIpad = hIpad.store.get("Make Ink Great.md");
+			await hIpad.store.flush(docIpad);
+			expect(docIpad.ink.strokes).toHaveLength(6);
+			// Every stroke (circle, J-arrow, "i", "f", "this", "is fine") must share the exact same char frame!
+			const baseChar = docIpad.ink.strokes[0].char;
+			expect(baseChar).toBeDefined();
+			for (const s of docIpad.ink.strokes) expect(s.char).toEqual(baseChar);
+
+			const ids = docIpad.ink.strokes.map((s) => s.id);
+			const ipadPts = ids.map((id) => hIpad.screenPoint(id, 0)!);
+
+			const hMac = await createEditorHarness("Make Ink Great.md", note, macos, vault);
+			try {
+				const macPts = ids.map((id) => hMac.screenPoint(id, 0)!);
+				const kx = macos.charWidth / ipad.charWidth;
+				const ky = macos.lineHeight / ipad.lineHeight;
+				for (let i = 1; i < ids.length; i++) {
+					const wantDx = (ipadPts[i][0] - ipadPts[0][0]) * kx;
+					const wantDy = (ipadPts[i][1] - ipadPts[0][1]) * ky;
+					expect(Math.abs(macPts[i][0] - macPts[0][0] - wantDx)).toBeLessThanOrEqual(0.5);
+					expect(Math.abs(macPts[i][1] - macPts[0][1] - wantDy)).toBeLessThanOrEqual(0.5);
+				}
+				// "i" of "if" must stay strictly to the right of the arrow tip and circle, never drifting left under "one.Lets"!
+				expect(hMac.screenStrokeBox(ids[2])!.x).toBeGreaterThan(hMac.screenStrokeBox(ids[1])!.x + hMac.screenStrokeBox(ids[1])!.w);
+
+				// Even on a freshly loaded tab (empty in-memory marginStrokes), continuing handwriting next to "this" joins cleanly!
+				const thisBox = hMac.screenStrokeBox(ids[4])!;
+				const contStart: [number, number] = [thisBox.x + thisBox.w + 24, thisBox.y + 4];
+				const contEnd: [number, number] = [contStart[0] + 40, thisBox.y + 12];
+				hMac.drawStroke([contStart, contEnd]);
+				const docMac = hMac.store.get("Make Ink Great.md");
+				const cont = docMac.ink.strokes[docMac.ink.strokes.length - 1];
+				expect(cont.char).toEqual(baseChar);
+				const gotCont = hMac.screenPoint(cont.id, 0)!;
+				expect(Math.abs(gotCont[0] - contStart[0])).toBeLessThanOrEqual(0.5);
+				expect(Math.abs(gotCont[1] - contStart[1])).toBeLessThanOrEqual(0.5);
+			} finally {
+				hMac.destroy();
+			}
+		} finally {
+			hIpad.destroy();
+		}
+	});
+
+	it("commits a stroke joined onto a wrapped/shifted char-anchored stroke at exact drawn coordinates (zero teleport)", async () => {
+		const note = "ok this is a new one.Lets see how this woks now\n\n\n";
+		const ipad: DeviceProfile = { fontSize: 16, lineHeight: 24, charWidth: 8, contentWidth: 700 };
+		// Narrower macOS column wraps "how" onto row 2, so the circle's rendered origin has ox !== 0 and oy !== top!
+		const macosWrapped: DeviceProfile = { fontSize: 20, lineHeight: 32, charWidth: 10, contentWidth: 260 };
+		const vault = new AsyncFakeVault();
+		const hIpad = await createEditorHarness("WrapJoin.md", note, ipad, vault);
+		try {
+			const howStart = note.indexOf("how");
+			const howEnd = howStart + "how".length;
+			const howBox = hIpad.wordBox(0, howStart, howEnd);
+			// Draw circle around "how" on iPad (row 1)
+			hIpad.drawStroke([
+				[howBox.x - 4, howBox.y - 4],
+				[howBox.x + howBox.w + 4, howBox.y - 4],
+				[howBox.x + howBox.w + 4, howBox.y + howBox.h + 4],
+				[howBox.x - 4, howBox.y + howBox.h + 4],
+				[howBox.x - 4, howBox.y - 4],
+			]);
+			const docIpad = hIpad.store.get("WrapJoin.md");
+			await hIpad.store.flush(docIpad);
+			const circleId = docIpad.ink.strokes[0].id;
+
+			const hMac = await createEditorHarness("WrapJoin.md", note, macosWrapped, vault);
+			try {
+				const tf = hMac.renderedTransform(circleId)!;
+				// Verify circle actually shifted on wrap (ox !== 0, oy !== top)
+				expect(Math.abs(tf.ox)).toBeGreaterThan(20);
+				expect(tf.oy).toBeGreaterThan(0);
+
+				// Draw an arrow on macOS starting directly on the bottom edge of the wrapped circle
+				const macCircle = hMac.screenStrokeBox(circleId)!;
+				const p0: [number, number] = [macCircle.x + macCircle.w / 2, macCircle.y + macCircle.h];
+				const p1: [number, number] = [p0[0] + 20, p0[1] + 28];
+				hMac.drawStroke([p0, p1]);
+
+				const docMac = hMac.store.get("WrapJoin.md");
+				await hMac.store.flush(docMac);
+				const arrowId = docMac.ink.strokes[1].id;
+				expect(docMac.ink.strokes[1].char).toEqual(docMac.ink.strokes[0].char);
+
+				// The committed arrow MUST render at exact drawn coords p0..p1 (not teleported by ox/oy!)
+				const got0 = hMac.screenPoint(arrowId, 0)!;
+				const got1 = hMac.screenPoint(arrowId, 1)!;
+				expect(Math.abs(got0[0] - p0[0])).toBeLessThanOrEqual(0.5);
+				expect(Math.abs(got0[1] - p0[1])).toBeLessThanOrEqual(0.5);
+				expect(Math.abs(got1[0] - p1[0])).toBeLessThanOrEqual(0.5);
+				expect(Math.abs(got1[1] - p1[1])).toBeLessThanOrEqual(0.5);
+
+				// Sync back to iPad: arrow still touches bottom of circle on iPad!
+				const hIpad2 = await createEditorHarness("WrapJoin.md", note, ipad, vault);
+				try {
+					const ipadCircle2 = hIpad2.screenStrokeBox(circleId)!;
+					const ipadArrow0 = hIpad2.screenPoint(arrowId, 0)!;
+					expect(Math.abs(ipadArrow0[0] - (ipadCircle2.x + ipadCircle2.w / 2))).toBeLessThanOrEqual(1);
+					expect(Math.abs(ipadArrow0[1] - (ipadCircle2.y + ipadCircle2.h))).toBeLessThanOrEqual(1);
+				} finally {
+					hIpad2.destroy();
+				}
+			} finally {
+				hMac.destroy();
+			}
+		} finally {
+			hIpad.destroy();
+		}
+	});
+
+	it("measures body charWidth via DOM probe instead of Canvas 2D (immune to WKWebView -apple-system fallback)", async () => {
+		const vault = new AsyncFakeVault();
+		const ipad: DeviceProfile = {
+			fontSize: 16,
+			lineHeight: 24,
+			charWidth: 7.5,
+			contentWidth: 700,
+			poisonCanvasCharWidth: 14.0,
+		};
+		const hIpad = await createEditorHarness("DomProbe.md", "hello world\n", ipad, vault);
+		try {
+			hIpad.drawStroke([
+				[10, 10],
+				[50, 10],
+			]);
+			const doc = hIpad.store.get("DomProbe.md");
+			expect(doc.ink.metrics).toEqual({ fontSize: 16, lineHeight: 24, charWidth: 7.5 });
+		} finally {
+			hIpad.destroy();
+		}
+	});
 });
 
 const arbDevicePair: fc.Arbitrary<[DeviceProfile, DeviceProfile]> = fc

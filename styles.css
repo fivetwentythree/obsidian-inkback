@@ -59,6 +59,19 @@
 	display: inline;
 }
 
+.inkback-measure {
+	position: fixed;
+	left: 0;
+	top: 0;
+	visibility: hidden;
+	pointer-events: none;
+	white-space: pre;
+	font-family: var(--inkback-m-ff);
+	font-size: var(--inkback-m-fs);
+	font-weight: var(--inkback-m-fw);
+	letter-spacing: var(--inkback-m-ls);
+}
+
 body.inkback-drawing .markdown-source-view .cm-scroller {
 	cursor: crosshair;
 }

@@ -22,9 +22,17 @@ export interface DeviceProfile {
 	lineHeight: number;
 	charWidth: number;
 	contentWidth: number;
+	/** Optional outer `.cm-content` width wider than `.cm-line` (Obsidian Readable line length). */
+	paneWidth?: number;
+	/** Optional leading hidden `.cm-line` elements (e.g. collapsed YAML Properties in Live Preview). */
+	hiddenLeadingLines?: number;
+	/** Optional `.cm-line` horizontal padding-left (px). */
+	linePadLeft?: number;
 	/** Optional poisoned CodeMirror heightOracle metrics (e.g. when a # Heading is the first short line in viewport). */
 	oracleCharWidth?: number;
 	oracleLineHeight?: number;
+	/** Optional poisoned Canvas 2D measureText charWidth (e.g. WKWebView -apple-system fallback). */
+	poisonCanvasCharWidth?: number;
 }
 
 export const IPAD_PROFILE: DeviceProfile = {
@@ -61,6 +69,9 @@ class FakeClassList {
 	has(c: string): boolean {
 		return this.set.has(c);
 	}
+	contains(c: string): boolean {
+		return this.set.has(c);
+	}
 }
 
 class FakeEl {
@@ -76,12 +87,16 @@ class FakeEl {
 	clientWidth = 500;
 	fontSizePx = 16;
 	lineHeightPx = ROW_H;
+	paddingLeftPx = 0;
+	paddingRightPx = 0;
+	textContent = "";
 	private captured = new Set<number>();
 	rect = { left: 0, top: 0, right: 500, bottom: 400, width: 500, height: 400 };
 
-	constructor(public readonly tag: string, cls?: string) {
+	constructor(public readonly tag: string, cls?: string, text?: string) {
 		this.classList = new FakeClassList(cls);
 		if (cls) this.attrs.set("class", cls);
+		if (text !== undefined) this.textContent = text;
 	}
 
 	setAttribute(k: string, v: string): void {
@@ -95,6 +110,21 @@ class FakeEl {
 	}
 	setCssProps(p: Record<string, string>): void {
 		for (const [k, v] of Object.entries(p)) this.props.set(k, v);
+		if (this.tag === "svg") {
+			const left = parseFloat(this.props.get("--inkback-left") ?? "0") || 0;
+			const top = parseFloat(this.props.get("--inkback-top") ?? "0") || 0;
+			const w = parseFloat(this.props.get("--inkback-w") ?? String(this.rect.width)) || 0;
+			const h = parseFloat(this.props.get("--inkback-h") ?? String(this.rect.height)) || 0;
+			const pRect = this.parentElement?.rect ?? { left: 0, top: 0 };
+			this.rect = {
+				left: pRect.left + left,
+				top: pRect.top + top,
+				right: pRect.left + left + w,
+				bottom: pRect.top + top + h,
+				width: w,
+				height: h,
+			};
+		}
 	}
 	append(...els: FakeEl[]): void {
 		for (const el of els) this.appendChild(el);
@@ -115,6 +145,21 @@ class FakeEl {
 	}
 	closest(): FakeEl | null {
 		return null;
+	}
+	querySelector(sel: string): FakeEl | null {
+		return this.querySelectorAll(sel)[0] ?? null;
+	}
+	querySelectorAll(sel: string): FakeEl[] {
+		const cls = sel.startsWith(".") ? sel.slice(1) : "";
+		const out: FakeEl[] = [];
+		const walk = (node: FakeEl): void => {
+			for (const ch of node.children) {
+				if (cls ? ch.classList.contains(cls) : ch.tag === sel) out.push(ch);
+				walk(ch);
+			}
+		};
+		walk(this);
+		return out;
 	}
 	addEventListener(type: string, fn: (e: unknown) => void): void {
 		let s = this.listeners.get(type);
@@ -140,19 +185,33 @@ class FakeEl {
 		this.captured.delete(id);
 	}
 	getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
+		if (this.tag === "span" && this.classList.contains("inkback-measure") && this.parentNode) {
+			const ff = this.props.get("--inkback-m-ff") ?? "";
+			const fs = parseFloat(this.props.get("--inkback-m-fs") ?? "16") || 16;
+			let cw = fs * 0.55;
+			for (const [fam, val] of fontCharWidthByFamily) {
+				if (ff.includes(fam)) {
+					cw = val;
+					break;
+				}
+			}
+			const w = this.textContent.length * cw;
+			return { left: 0, top: 0, right: w, bottom: fs, width: w, height: fs };
+		}
 		return { ...this.rect };
 	}
 }
 
 let globalsInstalled = false;
 const fontCharWidthByFamily = new Map<string, number>();
+const poisonCanvasCharWidthByFamily = new Map<string, number>();
 
 export function installFakeDomGlobals(): void {
 	if (globalsInstalled) return;
 	globalsInstalled = true;
 	const g = globalThis as Record<string, unknown>;
-	const makeEl = (tag: string) => {
-		if (tag !== "canvas") return new FakeEl(tag);
+	const makeEl = (tag: string, info?: { cls?: string; text?: string }) => {
+		if (tag !== "canvas") return new FakeEl(tag, info?.cls, info?.text);
 		let font = "400 16px sans-serif";
 		const ctx = {
 			get font() {
@@ -162,6 +221,9 @@ export function installFakeDomGlobals(): void {
 				font = v;
 			},
 			measureText(text: string) {
+				for (const [fam, cw] of poisonCanvasCharWidthByFamily) {
+					if (font.includes(fam)) return { width: text.length * cw };
+				}
 				for (const [fam, cw] of fontCharWidthByFamily) {
 					if (font.includes(fam)) return { width: text.length * cw };
 				}
@@ -173,6 +235,7 @@ export function installFakeDomGlobals(): void {
 		return { getContext: () => ctx };
 	};
 	g.createEl = makeEl;
+	g.createSpan = (info?: { cls?: string; text?: string }) => new FakeEl("span", info?.cls, info?.text);
 	g.activeDocument = {
 		createElementNS: (_ns: string, tag: string) => new FakeEl(tag),
 	};
@@ -191,11 +254,12 @@ export function installFakeDomGlobals(): void {
 		disconnect(): void {}
 	};
 	g.getComputedStyle = (el?: FakeEl) => ({
-		paddingLeft: "0",
-		paddingRight: "0",
+		paddingLeft: `${el?.paddingLeftPx ?? 0}px`,
+		paddingRight: `${el?.paddingRightPx ?? 0}px`,
 		fontSize: `${el?.fontSizePx ?? 16}px`,
 		lineHeight: `${el?.lineHeightPx ?? ROW_H}px`,
 		fontWeight: "400",
+		letterSpacing: "normal",
 		fontFamily: el?.attrs.get("data-font-family") ?? "sans-serif",
 	});
 	if (typeof g.Element === "undefined") g.Element = FakeEl;
@@ -246,6 +310,9 @@ export interface EditorHarness {
 	renderedTransform(strokeId: string): RenderedTransform | null;
 	renderedStrokeBox(strokeId: string): { x: number; y: number; w: number; h: number } | null;
 	renderedPoint(strokeId: string, idx: number): [number, number] | null;
+	svgLeft(): number;
+	screenStrokeBox(strokeId: string): { x: number; y: number; w: number; h: number } | null;
+	screenPoint(strokeId: string, idx: number): [number, number] | null;
 	destroy(): void;
 }
 
@@ -283,8 +350,12 @@ export async function createEditorHarness(
 					lineHeight: widthOrProfile.lineHeight ?? ROW_H,
 					charWidth: widthOrProfile.charWidth ?? CHAR_W,
 					contentWidth: widthOrProfile.contentWidth ?? 500,
+					paneWidth: widthOrProfile.paneWidth,
+					hiddenLeadingLines: widthOrProfile.hiddenLeadingLines,
+					linePadLeft: widthOrProfile.linePadLeft,
 					oracleCharWidth: widthOrProfile.oracleCharWidth,
 					oracleLineHeight: widthOrProfile.oracleLineHeight,
+					poisonCanvasCharWidth: widthOrProfile.poisonCanvasCharWidth,
 				};
 
 	let docTop = 0;
@@ -293,7 +364,32 @@ export async function createEditorHarness(
 	const fontTag = `HarnessFont_${Math.random().toString(36).slice(2, 10)}`;
 	contentDOM.setAttribute("data-font-family", fontTag);
 	fontCharWidthByFamily.set(fontTag, prof.charWidth);
+	if (prof.poisonCanvasCharWidth !== undefined) poisonCanvasCharWidthByFamily.set(fontTag, prof.poisonCanvasCharWidth);
 	scrollDOM.append(contentDOM);
+
+	const linePadLeft = (): number => prof.linePadLeft ?? 0;
+	const outerWidth = (): number => Math.max(prof.contentWidth + linePadLeft(), prof.paneWidth ?? prof.contentWidth + linePadLeft());
+	const lineOuterLeft = (): number => (prof.paneWidth ? Math.max(0, (outerWidth() - (prof.contentWidth + linePadLeft())) / 2) : 0);
+	const textLeft = (): number => lineOuterLeft() + linePadLeft();
+
+	const syncLineDom = (totalH: number): void => {
+		if (!prof.paneWidth && !prof.hiddenLeadingLines && !prof.linePadLeft) return;
+		contentDOM.children.length = 0;
+		const hidden = prof.hiddenLeadingLines ?? 0;
+		for (let i = 0; i < hidden; i++) {
+			const h = new FakeEl("div", "cm-line HyperMD-frontmatter");
+			h.clientWidth = 0;
+			h.rect = { left: 0, top: docTop, right: 0, bottom: docTop, width: 0, height: 0 };
+			contentDOM.appendChild(h);
+		}
+		const lineEl = new FakeEl("div", "cm-line");
+		const left = lineOuterLeft();
+		const w = prof.contentWidth + linePadLeft();
+		lineEl.clientWidth = w;
+		lineEl.paddingLeftPx = linePadLeft();
+		lineEl.rect = { left, top: docTop, right: left + w, bottom: docTop + Math.min(prof.lineHeight, totalH), width: w, height: prof.lineHeight };
+		contentDOM.appendChild(lineEl);
+	};
 
 	const computeLayout = (): LineLayout[] => {
 		const charsPerRow = Math.max(1, Math.floor(prof.contentWidth / prof.charWidth));
@@ -312,15 +408,19 @@ export async function createEditorHarness(
 	const updateRects = (): void => {
 		const layout = computeLayout();
 		const totalH = layout.length ? layout[layout.length - 1].top + layout[layout.length - 1].height : prof.lineHeight;
-		scrollDOM.rect = { left: 0, top: 0, right: prof.contentWidth, bottom: totalH, width: prof.contentWidth, height: totalH };
-		contentDOM.clientWidth = prof.contentWidth;
+		const ow = outerWidth();
+		scrollDOM.rect = { left: 0, top: 0, right: ow, bottom: totalH, width: ow, height: totalH };
+		contentDOM.clientWidth = ow;
 		contentDOM.fontSizePx = prof.fontSize;
 		contentDOM.lineHeightPx = prof.lineHeight;
 		fontCharWidthByFamily.set(fontTag, prof.charWidth);
-		contentDOM.rect = { left: 0, top: docTop, right: prof.contentWidth, bottom: docTop + totalH, width: prof.contentWidth, height: totalH };
+		contentDOM.rect = { left: 0, top: docTop, right: ow, bottom: docTop + totalH, width: ow, height: totalH };
+		syncLineDom(totalH);
 		for (const ch of scrollDOM.children) {
 			if (ch.tag === "svg") {
-				ch.rect = { left: 0, top: docTop, right: prof.contentWidth, bottom: docTop + totalH, width: prof.contentWidth, height: totalH };
+				const left = parseFloat(ch.props.get("--inkback-left") ?? "0") || 0;
+				const w = parseFloat(ch.props.get("--inkback-w") ?? String(prof.contentWidth)) || prof.contentWidth;
+				ch.rect = { left, top: docTop, right: left + w, bottom: docTop + totalH, width: w, height: totalH };
 			}
 		}
 	};
@@ -404,7 +504,7 @@ export async function createEditorHarness(
 			const lineLen = target.to - target.from;
 			const rowStart = Math.min(lineLen, row * target.charsPerRow);
 			const rowEnd = Math.min(lineLen, (row + 1) * target.charsPerRow);
-			const col = Math.min(rowEnd - rowStart, Math.max(0, Math.round(coords.x / prof.charWidth)));
+			const col = Math.min(rowEnd - rowStart, Math.max(0, Math.round((coords.x - textLeft()) / prof.charWidth)));
 			return target.from + rowStart + col;
 		},
 		coordsAtPos(pos: number) {
@@ -414,7 +514,7 @@ export async function createEditorHarness(
 			const off = clamped - ln.from;
 			const row = Math.min(lay.rows - 1, Math.floor(off / lay.charsPerRow));
 			const col = off - row * lay.charsPerRow;
-			const left = col * prof.charWidth;
+			const left = textLeft() + col * prof.charWidth;
 			const top = docTop + lay.top + row * prof.lineHeight;
 			return { left, right: left, top, bottom: top + prof.lineHeight };
 		},
@@ -426,7 +526,7 @@ export async function createEditorHarness(
 			const off = pos - ln.from;
 			const row = Math.min(lay.rows - 1, Math.floor(off / lay.charsPerRow));
 			const col = off - row * lay.charsPerRow;
-			const left = col * prof.charWidth;
+			const left = textLeft() + col * prof.charWidth;
 			const top = docTop + lay.top + row * prof.lineHeight;
 			return { left, right: left + prof.charWidth, top, bottom: top + prof.lineHeight };
 		},
@@ -576,6 +676,28 @@ export async function createEditorHarness(
 			const s = store.get(notePath).ink.strokes.find((x) => x.id === strokeId);
 			if (!tf || !s || !s.points[idx]) return null;
 			return [tf.ox + s.points[idx][0] * tf.kx, tf.oy + s.points[idx][1] * tf.ky];
+		},
+		svgLeft() {
+			layer.scheduleRender();
+			const svg = (layer as unknown as { svg: FakeEl }).svg;
+			return svg.getBoundingClientRect().left;
+		},
+		screenStrokeBox(strokeId: string) {
+			const tf = getRenderedTransform(strokeId);
+			const s = store.get(notePath).ink.strokes.find((x) => x.id === strokeId);
+			if (!tf || !s) return null;
+			const svg = (layer as unknown as { svg: FakeEl }).svg;
+			const sx = svg.getBoundingClientRect().left;
+			const b = bbox(s.points);
+			return { x: sx + tf.ox + b.x * tf.kx, y: tf.oy + b.y * tf.ky, w: b.w * tf.kx, h: b.h * tf.ky };
+		},
+		screenPoint(strokeId: string, idx: number) {
+			const tf = getRenderedTransform(strokeId);
+			const s = store.get(notePath).ink.strokes.find((x) => x.id === strokeId);
+			if (!tf || !s || !s.points[idx]) return null;
+			const svg = (layer as unknown as { svg: FakeEl }).svg;
+			const sx = svg.getBoundingClientRect().left;
+			return [sx + tf.ox + s.points[idx][0] * tf.kx, tf.oy + s.points[idx][1] * tf.ky];
 		},
 		destroy() {
 			layer.destroy();

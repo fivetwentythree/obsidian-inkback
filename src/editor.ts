@@ -38,29 +38,66 @@ const HL_MAX_SAMPLES = 80;
 const SMALL_MARK_PX = 18;
 const SMALL_JOIN_PX = 14;
 const TOUCH_JOIN_PX = 6;
-const MARGIN_JOIN_X = 36;
+const MARGIN_JOIN_X = 48;
 const MARGIN_LINE_Y = 30;
 const CHAR_WIDTH_SAMPLE = "etaoin shrdlu cmfwyp vbgkqj xz 0123456789";
 
-let measureCtx: CanvasRenderingContext2D | null | undefined;
+const charWidthCache = new Map<string, number>();
 
-function measureBodyCharWidth(cs: CSSStyleDeclaration, fontSize: number): number {
-	if (measureCtx === undefined) {
+/**
+ * Measure average body character width using a temporary hidden DOM span attached outside
+ * `.cm-content` (so CodeMirror's DOMObserver never sees it), cached per font style.
+ * Avoids WKWebView/Electron Canvas 2D `-apple-system` and Obsidian `"??"` font-stack mismatches.
+ */
+function measureBodyCharWidth(host: HTMLElement, cs: CSSStyleDeclaration, fontSize: number, scaleX = 1): number {
+	const family = cs.fontFamily || "sans-serif";
+	const weight = cs.fontWeight || "400";
+	const spacing = cs.letterSpacing || "normal";
+	const key = `${family}|${fontSize}|${weight}|${spacing}`;
+	const hit = charWidthCache.get(key);
+	if (hit !== undefined) return hit;
+	let measured = 0;
+	if (typeof createSpan === "function") {
+		const probe = createSpan({ cls: "inkback-measure", text: CHAR_WIDTH_SAMPLE });
+		probe.setCssProps({
+			"--inkback-m-ff": family,
+			"--inkback-m-fs": `${fontSize}px`,
+			"--inkback-m-fw": weight,
+			"--inkback-m-ls": spacing,
+		});
 		try {
-			const c = typeof createEl === "function" ? createEl("canvas") : null;
-			measureCtx = c && typeof c.getContext === "function" ? c.getContext("2d") : null;
-		} catch {
-			measureCtx = null;
+			host.appendChild(probe);
+			const w = probe.getBoundingClientRect().width / (scaleX || 1);
+			if (Number.isFinite(w) && w > 0) measured = w / CHAR_WIDTH_SAMPLE.length;
+		} finally {
+			probe.remove();
 		}
 	}
-	if (measureCtx) {
-		const family = cs.fontFamily || "sans-serif";
-		const weight = cs.fontWeight || "400";
-		measureCtx.font = `${weight} ${fontSize}px ${family}`;
-		const w = measureCtx.measureText(CHAR_WIDTH_SAMPLE).width;
-		if (Number.isFinite(w) && w > 0) return w / CHAR_WIDTH_SAMPLE.length;
-	}
-	return fontSize * 0.55;
+	const result = measured > 0 ? measured : fontSize * 0.55;
+	if (charWidthCache.size >= 32) charWidthCache.clear();
+	charWidthCache.set(key, result);
+	return result;
+}
+
+const SKIP_LINE_CLASSES = [
+	"HyperMD-list-line",
+	"HyperMD-quote",
+	"HyperMD-codeblock",
+	"HyperMD-callout",
+	"HyperMD-table-row",
+	"HyperMD-frontmatter",
+] as const;
+
+function isPlainLine(el: HTMLElement): boolean {
+	for (const cls of SKIP_LINE_CLASSES) if (el.classList.contains(cls)) return false;
+	return true;
+}
+
+function isClosedPoints(points: readonly Point[], box: { w: number; h: number }): boolean {
+	if (points.length < 3 || Math.min(box.w, box.h) < 8) return false;
+	const p0 = points[0];
+	const pN = points[points.length - 1];
+	return Math.hypot(pN[0] - p0[0], pN[1] - p0[1]) <= Math.max(box.w, box.h) * 0.5;
 }
 
 export function textLines(doc: Text): LineSource {
@@ -271,7 +308,9 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const sizer = view.contentDOM.closest<HTMLElement>(".cm-sizer") ?? view.contentDOM.parentElement ?? view.contentDOM;
 		const watch = (): void => {
 			this.resized.disconnect();
+			this.resized.observe(view.scrollDOM);
 			this.resized.observe(sizer);
+			if (view.contentDOM !== sizer) this.resized.observe(view.contentDOM);
 			for (const child of Array.from(sizer.children)) this.resized.observe(child);
 		};
 		watch();
@@ -649,7 +688,41 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		this.view.requestMeasure({ key: this, read: (v) => this.measure(v), write: (m) => this.write(m) });
 	}
 
-	private readGeometry(): Geometry {
+	/**
+	 * Measure the actual text column (left edge in screen px, inner width in CSS px).
+	 * Under Obsidian's Readable line length, `.cm-content` can span the full pane while `.cm-line`
+	 * is horizontally centered inside it; measuring the first visible plain `.cm-line` keeps `x = 0`
+	 * locked to column 0 of the text across devices, window widths, and Reading view.
+	 */
+	private columnBounds(view: EditorView): { left: number; width: number } {
+		const cd = view.contentDOM;
+		const sx = view.scaleX || 1;
+		let fallback: { left: number; width: number } | null = null;
+		for (const child of Array.from(cd.children)) {
+			if (!child.classList.contains("cm-line")) continue;
+			const el = child as HTMLElement;
+			const r = el.getBoundingClientRect();
+			if (r.width <= 0 || r.height <= 0) continue;
+			if (isPlainLine(el)) {
+				const lcs = getComputedStyle(el);
+				const padL = parseFloat(lcs.paddingLeft) || 0;
+				const padR = parseFloat(lcs.paddingRight) || 0;
+				const w = el.clientWidth > 0 ? el.clientWidth - padL - padR : r.width / sx - padL - padR;
+				return { left: r.left + padL * sx, width: Math.max(0, w) };
+			}
+			if (!fallback && !el.classList.contains("HyperMD-table-row")) {
+				fallback = { left: r.left, width: Math.max(0, el.clientWidth || r.width / sx) };
+			}
+		}
+		if (fallback) return fallback;
+		const cRect = cd.getBoundingClientRect();
+		const cs = getComputedStyle(cd);
+		const padL = parseFloat(cs.paddingLeft) || 0;
+		const padR = parseFloat(cs.paddingRight) || 0;
+		return { left: cRect.left + padL * sx, width: Math.max(0, cd.clientWidth - padL - padR) };
+	}
+
+	private readGeometry(col: { left: number; width: number }): Geometry {
 		const view = this.view;
 		const sd = view.scrollDOM;
 		const cd = view.contentDOM;
@@ -657,15 +730,12 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const sy = view.scaleY || 1;
 		const sRect = sd.getBoundingClientRect();
 		const cRect = cd.getBoundingClientRect();
-		const cs = getComputedStyle(cd);
-		const padL = parseFloat(cs.paddingLeft) || 0;
-		const padR = parseFloat(cs.paddingRight) || 0;
 		const baseLeft = sRect.left - sd.scrollLeft * sx;
 		const baseTop = sRect.top - sd.scrollTop * sy;
 		return {
-			left: (cRect.left - baseLeft) / sx + padL,
+			left: (col.left - baseLeft) / sx,
 			top: (view.documentTop - baseTop) / sy,
-			width: Math.max(0, cd.clientWidth - padL - padR),
+			width: col.width,
 			height: Math.max(0, (cRect.bottom - view.documentTop) / sy),
 		};
 	}
@@ -694,9 +764,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	}
 
 	/**
-	 * Measure body typography directly from `.cm-content` CSS + Canvas 2D text metrics.
-	 * Avoids CodeMirror's `defaultCharacterWidth`/`defaultLineHeight`, which sample the first short
-	 * line in the viewport and get poisoned whenever a `# Heading` scrolls into view.
+	 * Measure body typography from `.cm-content` CSS + a cached hidden DOM span probe.
+	 * Avoids both CodeMirror's heading-poisonable `heightOracle` and Canvas 2D `-apple-system` drift.
 	 */
 	private readMetrics(view: EditorView): Metrics {
 		const cs = getComputedStyle(view.contentDOM);
@@ -704,7 +773,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const rawLh = parseFloat(cs.lineHeight);
 		const scrollLh = Number.isFinite(rawLh) && rawLh > 0 ? rawLh : parseFloat(getComputedStyle(view.scrollDOM).lineHeight);
 		const lineHeight = Number.isFinite(scrollLh) && scrollLh > 0 ? scrollLh : fontSize * 1.5;
-		const charWidth = measureBodyCharWidth(cs, fontSize);
+		const charWidth = measureBodyCharWidth(view.scrollDOM, cs, fontSize, view.scaleX || 1);
 		return {
 			fontSize: Math.round(fontSize * 100) / 100,
 			lineHeight: Math.round(lineHeight * 100) / 100,
@@ -717,7 +786,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	}
 
 	private measure(view: EditorView): Measured {
-		const geo = this.readGeometry();
+		const col = this.columnBounds(view);
+		const geo = this.readGeometry(col);
 		const spaceTops = this.spaceTopsNow(view);
 		const origins = new Map<string, [number, number]>();
 		const doc = this.doc;
@@ -727,7 +797,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			const text = view.state.doc;
 			const sx = view.scaleX || 1;
 			const sy = view.scaleY || 1;
-			let originX: number | null = null;
+			const originX = col.left;
 			for (const s of doc.ink.strokes) {
 				if (s.space) {
 					const t = spaceTops.get(s.space);
@@ -753,13 +823,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 					}
 					if (targetPos !== null) {
 						const c = view.coordsAtPos(targetPos, 1);
-						if (c) {
-							if (originX === null) {
-								const cRect = view.contentDOM.getBoundingClientRect();
-								originX = cRect.left + (parseFloat(getComputedStyle(view.contentDOM).paddingLeft) || 0);
-							}
-							[ox, oy] = charOrigin(s.char, (c.left - originX) / sx, (c.top - view.documentTop) / sy, kx, ky);
-						}
+						if (c) [ox, oy] = charOrigin(s.char, (c.left - originX) / sx, (c.top - view.documentTop) / sy, kx, ky);
 					}
 				}
 				origins.set(s.id, [ox, oy]);
@@ -1004,14 +1068,15 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const [kx, ky] = scale;
 		const kAvg = (kx + ky) / 2;
 		const canonSize = Math.round((base.size / kAvg) * 100) / 100;
-		const toCanon = (pts: readonly Point[], top: number): Point[] => quantizePoints(pts.map(([x, y, p]) => [x / kx, (y - top) / ky, p]));
+		const toCanon = (pts: readonly Point[], ox: number, oy: number): Point[] =>
+			quantizePoints(pts.map(([x, y, p]) => [(x - ox) / kx, (y - oy) / ky, p]));
 
 		const sp = this.spaceAt(d.points[0][1]);
 		if (sp) {
 			const [id, top, h] = sp;
 			const space = doc.ink.spaces.find((s) => s.id === id);
 			const after: Anchor = space && space.after !== "end" ? space.after : { line: text.lines - 1, hash: hashLine(text.line(text.lines).text) };
-			const stroke: Stroke = { ...base, size: canonSize, id: newId(), anchor: { ...after }, points: toCanon(d.points, top), space: id, round };
+			const stroke: Stroke = { ...base, size: canonSize, id: newId(), anchor: { ...after }, points: toCanon(d.points, 0, top), space: id, round };
 			let maxY = -Infinity;
 			for (const p of stroke.points) if (p[1] > maxY) maxY = p[1];
 			const bottom = maxY + stroke.size / 2;
@@ -1021,8 +1086,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		}
 		const sx = view.scaleX || 1;
 		const sy = view.scaleY || 1;
-		const cRect = view.contentDOM.getBoundingClientRect();
-		const originX = cRect.left + (parseFloat(getComputedStyle(view.contentDOM).paddingLeft) || 0);
+		const originX = this.columnBounds(view).left;
 		const tolX = Math.max(8, curMetrics.charWidth * 1.5);
 
 		if (base.tool === "highlighter") {
@@ -1035,7 +1099,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 					size: canonSize,
 					id: newId(),
 					anchor: { line: startLine.number - 1, hash: hashLine(startLine.text) },
-					points: toCanon(d.points, top),
+					points: toCanon(d.points, 0, top),
 					text: hl.text,
 					round,
 				};
@@ -1057,21 +1121,31 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const centerHit = this.textHitAt(cx, cy, originX, sx, sy, tolX, MARGIN_TOL);
 		const centerOnMid = centerHit !== null && centerHit >= midLine.from && centerHit <= midLine.to;
 		const overMid = this.overTextSummary(d.points, midLine.from, midLine.to, originX, sx, sy, tolX);
-		const isClosedLoop = Math.hypot(pEnd[0] - pStart[0], pEnd[1] - pStart[1]) <= Math.max(box.w, box.h) * 0.5 && Math.min(box.w, box.h) >= 8;
+		const isClosedLoop = isClosedPoints(d.points, box);
 		const isMargin = !centerOnMid && overMid.onMidLine === 0 && overMid.fraction < 0.5;
 		const reachesMargin = !isClosedLoop && (startHit === null) !== (endHit === null);
+		const extendsOffText =
+			!isClosedLoop &&
+			(this.textHitAt(pStart[0], pStart[1], originX, sx, sy, tolX, MARGIN_TOL) === null ||
+				this.textHitAt(pEnd[0], pEnd[1], originX, sx, sy, tolX, MARGIN_TOL) === null ||
+				overMid.fraction < 0.5);
 
 		if (base.tool === "pen") {
-			const related = this.findRelatedStroke(doc, d.points, box, isMargin, round, scale, curMetrics);
+			const related = this.findRelatedStroke(doc, d.points, box, isMargin, round, scale, curMetrics, originX, sx, sy, tolX);
 			if (related) {
 				const line = text.lineAt(Math.min(related.pos.linePos, text.length));
 				const top = view.lineBlockAt(line.from).top;
+				// When inheriting a char frame whose rendered origin shifted (wrap or another device),
+				// express the new stroke relative to that exact rendered origin so it commits in place.
+				const relOrigin = related.stroke.char ? this.origins.get(related.stroke.id) : undefined;
+				const ox = relOrigin ? relOrigin[0] : 0;
+				const oy = relOrigin ? relOrigin[1] : top;
 				const stroke: Stroke = {
 					...base,
 					size: canonSize,
 					id: newId(),
 					anchor: { line: line.number - 1, hash: hashLine(line.text) },
-					points: toCanon(d.points, top),
+					points: toCanon(d.points, ox, oy),
 					round,
 				};
 				const entry: StrokePos = { linePos: line.from };
@@ -1080,7 +1154,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 					stroke.char = { ...related.stroke.char };
 					entry.charPos = related.pos.charPos;
 				}
-				if (isMargin || reachesMargin) this.marginStrokes.add(stroke.id);
+				if (isMargin || reachesMargin || extendsOffText) this.marginStrokes.add(stroke.id);
 				this.pos.set(stroke.id, entry);
 				doc.addStrokes([stroke]);
 				return;
@@ -1099,11 +1173,11 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			size: canonSize,
 			id: newId(),
 			anchor: { line: line.number - 1, hash: hashLine(line.text) },
-			points: toCanon(d.points, top),
+			points: toCanon(d.points, 0, top),
 			round,
 		};
 		const entry: StrokePos = { linePos: line.from };
-		if (isMargin || reachesMargin) {
+		if (isMargin || reachesMargin || extendsOffText) {
 			this.marginStrokes.add(stroke.id);
 		} else {
 			const charHit = this.charUnder(line.from, line.to, box, cy, line.number - 1, top, originX, sx, sy, tolX, kx, ky, centerOnMid ? centerHit : null);
@@ -1234,6 +1308,10 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		round: number,
 		scale: [number, number],
 		cur: Metrics,
+		originX: number,
+		sx: number,
+		sy: number,
+		tolX: number,
 	): { stroke: Stroke; pos: StrokePos } | null {
 		const [kx, ky] = scale;
 		const uX = cur.charWidth / 8;
@@ -1264,8 +1342,26 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			if (dx <= touchJoin && dy <= touchJoin && strokesTouch(points, 0, 0, s.points, o[0], o[1], touchJoin, kx, ky)) {
 				return { stroke: s, pos };
 			}
-			if (isMargin && (!s.char || this.marginStrokes.has(s.id)) && dx <= marginJoinX && dy <= marginLineY) {
-				return { stroke: s, pos };
+			if (isMargin && dx <= marginJoinX && dy <= marginLineY) {
+				if (!s.char || this.marginStrokes.has(s.id)) return { stroke: s, pos };
+				// Reloaded strokes with `char` inherited from a circle: allow margin continuation if the candidate itself extends off-text.
+				const closed = isClosedPoints(s.points, raw);
+				const offText = closed
+					? this.textHitAt(cx0 + cw / 2, cy0 + ch / 2, originX, sx, sy, tolX, MARGIN_TOL) === null
+					: this.textHitAt(s.points[0][0] * kx + o[0], s.points[0][1] * ky + o[1], originX, sx, sy, tolX, MARGIN_TOL) === null ||
+						this.textHitAt(
+							s.points[s.points.length - 1][0] * kx + o[0],
+							s.points[s.points.length - 1][1] * ky + o[1],
+							originX,
+							sx,
+							sy,
+							tolX,
+							MARGIN_TOL,
+						) === null;
+				if (offText) {
+					this.marginStrokes.add(s.id);
+					return { stroke: s, pos };
+				}
 			}
 		}
 		return null;
