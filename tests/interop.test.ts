@@ -57,10 +57,33 @@ describe.skipIf(!SRC)("inkback CLI interop", () => {
 		});
 		const ink = emptyInk();
 		ink.contentWidth = 700;
-		ink.strokes = [at(7, "s-fit"), at(10, "s-seeds"), at(8, "s-hl", { tool: "highlighter", color: "#F0E442", size: 14, style: undefined })];
+		ink.strokes = [
+			at(7, "s-fit"),
+			at(10, "s-seeds"),
+			at(8, "s-hl", {
+				tool: "highlighter",
+				color: "#F0E442",
+				size: 14,
+				style: undefined,
+				text: { ch: 3, endLine: 8, endCh: 20 },
+			}),
+			// Cross-line arrow + arrowheads anchored together on line 8, like commitStroke now produces.
+			at(8, "s-arrow", {
+				points: [
+					[160, 8, 0.5],
+					[280, -24, 0.5],
+				],
+			}),
+			at(8, "s-head", {
+				points: [
+					[272, -28, 0.5],
+					[280, -24, 0.5],
+				],
+			}),
+		];
 		ink.spaces = [{ id: "sp1", after: { line: 8, hash: hashLine(lines[8]) }, height: 160 }];
 		ink.strokes.push({ ...at(8, "s-space"), space: "sp1" });
-		ink.review = { round: 1, submittedAt: "2026-01-01T00:00:00.000Z" };
+		ink.review = { round: 1, submittedAt: "2026-01-01T00:00:00.000Z", extra: { origin: "ipad" } };
 		const side = join(vault, sidecarPath(note, "Attachments/Ink"));
 		mkdirSync(join(side, ".."), { recursive: true });
 		writeFileSync(side, serializeInk(ink));
@@ -69,7 +92,7 @@ describe.skipIf(!SRC)("inkback CLI interop", () => {
 
 		const rendered = JSON.parse(run(vault, ["render", note, "--json"])) as { anchored: string; strokes: number; malformed: boolean };
 		expect(rendered.malformed).toBe(false);
-		expect(rendered.strokes).toBe(4);
+		expect(rendered.strokes).toBe(6);
 		const idx = JSON.parse(readFileSync(rendered.anchored, "utf8")) as {
 			strokes_dropped: number;
 			spaces: { id: string; after_line: number; strokes: number }[];
@@ -78,7 +101,7 @@ describe.skipIf(!SRC)("inkback CLI interop", () => {
 		expect(idx.strokes_dropped).toBe(0);
 		expect(idx.spaces).toMatchObject([{ id: "sp1", after_line: 9, strokes: 1 }]);
 		const ids = idx.clusters.flatMap((c) => c.stroke_ids).sort();
-		expect(ids).toEqual(expect.arrayContaining(["s-fit", "s-hl", "s-seeds"]));
+		expect(ids).toEqual(expect.arrayContaining(["s-arrow", "s-fit", "s-head", "s-hl", "s-seeds"]));
 		for (const c of idx.clusters) expect(c.anchor_status.every((st) => st === "exact")).toBe(true);
 		// 1-based in inkback's index: line 8 is "2. Fit the baseline."
 		expect(idx.clusters.find((c) => c.stroke_ids.includes("s-fit"))!.anchor_lines).toContain(8);
@@ -90,15 +113,25 @@ describe.skipIf(!SRC)("inkback CLI interop", () => {
 		const shifted = parseInk(readFileSync(side, "utf8"));
 		expect(shifted.malformed).toBeFalsy();
 		const now = arrayLines(splitLines(after));
-		const want: Record<string, string> = { "s-fit": lines[7], "s-seeds": lines[10], "s-hl": lines[8], "s-space": lines[8] };
+		const want: Record<string, string> = {
+			"s-fit": lines[7],
+			"s-seeds": lines[10],
+			"s-hl": lines[8],
+			"s-arrow": lines[8],
+			"s-head": lines[8],
+			"s-space": lines[8],
+		};
 		for (const s of shifted.strokes) {
 			const [ln, status] = resolveAnchor(now, s.anchor.line, s.anchor.hash);
 			expect(status, s.id).toBe("exact");
 			expect(splitLines(after)[ln], s.id).toBe(want[s.id]);
 			expect(s.round, s.id).toBe(1);
 		}
+		const hlAfter = shifted.strokes.find((s) => s.id === "s-hl")!;
+		expect(hlAfter.text).toEqual({ ch: 3, endLine: hlAfter.anchor.line, endCh: 20 });
+		expect(shifted.strokes.find((s) => s.id === "s-arrow")!.anchor.line).toBe(shifted.strokes.find((s) => s.id === "s-head")!.anchor.line);
 		expect(shifted.strokes.find((s) => s.id === "s-seeds")!.anchor.line).toBeGreaterThan(10);
-		expect(shifted.review).toEqual({ round: 1, submittedAt: "2026-01-01T00:00:00.000Z" });
+		expect(shifted.review).toEqual({ round: 1, submittedAt: "2026-01-01T00:00:00.000Z", extra: { origin: "ipad" } });
 		if (process.env.INKBACK_KEEP) writeFileSync(process.env.INKBACK_KEEP, JSON.stringify({ vault, png: rendered.anchored.replace(/anchored\.json$/, "p1.png") }));
 		const sp = shifted.spaces[0];
 		expect(sp.after !== "end" && splitLines(after)[sp.after.line]).toBe(lines[8]);

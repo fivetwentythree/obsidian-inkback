@@ -60,7 +60,9 @@ export function strokePath(s: Pick<Stroke, "tool" | "style" | "shape" | "size" |
 	const box = bbox(s.points);
 	if (s.tool === "pen" && Math.max(box.w, box.h) < s.size * 1.5) {
 		// A tap or a tiny flick (the dot of a question mark): tapers would erase it, so draw a dot.
-		const r = Math.max(1, s.size * (0.55 + 0.45 * Math.max(...s.points.map((p) => p[2]))));
+		let maxP = 0;
+		for (const p of s.points) if (p[2] > maxP) maxP = p[2];
+		const r = Math.max(1, s.size * (0.55 + 0.45 * maxP));
 		const cx = box.x + box.w / 2 + ox;
 		const cy = box.y + box.h / 2 + oy;
 		return { d: `M${fmt(cx - r)},${fmt(cy)}a${fmt(r)},${fmt(r)} 0 1,0 ${fmt(2 * r)},0a${fmt(r)},${fmt(r)} 0 1,0 ${fmt(-2 * r)},0Z`, filled: true };
@@ -123,26 +125,121 @@ function segDist2(px: number, py: number, ax: number, ay: number, bx: number, by
 	return qx * qx + qy * qy;
 }
 
-/** True when the segment from (ax, ay) to (bx, by), widened by `radius`, touches the stroke. */
-export function hitsStroke(points: readonly Point[], size: number, ox: number, oy: number, ax: number, ay: number, bx: number, by: number, radius: number): boolean {
-	const r = radius + size / 2;
+function cross(ax: number, ay: number, bx: number, by: number, cx: number, cy: number): number {
+	return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+function onSeg(ax: number, ay: number, bx: number, by: number, px: number, py: number): boolean {
+	return (
+		px >= Math.min(ax, bx) - 1e-9 &&
+		px <= Math.max(ax, bx) + 1e-9 &&
+		py >= Math.min(ay, by) - 1e-9 &&
+		py <= Math.max(ay, by) + 1e-9
+	);
+}
+
+function segsIntersect(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number): boolean {
+	const d1 = cross(cx, cy, dx, dy, ax, ay);
+	const d2 = cross(cx, cy, dx, dy, bx, by);
+	const d3 = cross(ax, ay, bx, by, cx, cy);
+	const d4 = cross(ax, ay, bx, by, dx, dy);
+	if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return true;
+	if (d1 === 0 && onSeg(cx, cy, dx, dy, ax, ay)) return true;
+	if (d2 === 0 && onSeg(cx, cy, dx, dy, bx, by)) return true;
+	if (d3 === 0 && onSeg(ax, ay, bx, by, cx, cy)) return true;
+	return d4 === 0 && onSeg(ax, ay, bx, by, dx, dy);
+}
+
+function segSegWithin(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number, r2: number): boolean {
+	if (segsIntersect(ax, ay, bx, by, cx, cy, dx, dy)) return true;
+	return (
+		segDist2(ax, ay, cx, cy, dx, dy) <= r2 ||
+		segDist2(bx, by, cx, cy, dx, dy) <= r2 ||
+		segDist2(cx, cy, ax, ay, bx, by) <= r2 ||
+		segDist2(dx, dy, ax, ay, bx, by) <= r2
+	);
+}
+
+/** True when the segment from (ax, ay) to (bx, by), widened by `radius`, touches the scaled stroke. */
+export function hitsStroke(
+	points: readonly Point[],
+	size: number,
+	ox: number,
+	oy: number,
+	ax: number,
+	ay: number,
+	bx: number,
+	by: number,
+	radius: number,
+	kx = 1,
+	ky = 1,
+): boolean {
+	const r = radius + (size * ((kx + ky) / 2)) / 2;
 	const r2 = r * r;
-	const b = bbox(points, r);
+	const b = bbox(points);
+	const x0 = b.x * kx + ox - r;
+	const y0 = b.y * ky + oy - r;
+	const x1 = (b.x + b.w) * kx + ox + r;
+	const y1 = (b.y + b.h) * ky + oy + r;
 	const minX = Math.min(ax, bx);
 	const maxX = Math.max(ax, bx);
 	const minY = Math.min(ay, by);
 	const maxY = Math.max(ay, by);
-	if (maxX < b.x + ox || minX > b.x + ox + b.w || maxY < b.y + oy || minY > b.y + oy + b.h) return false;
+	if (maxX < x0 || minX > x1 || maxY < y0 || minY > y1) return false;
 	for (let i = 0; i < points.length; i++) {
-		const px = points[i][0] + ox;
-		const py = points[i][1] + oy;
+		const px = points[i][0] * kx + ox;
+		const py = points[i][1] * ky + oy;
 		if (segDist2(px, py, ax, ay, bx, by) <= r2) return true;
 		if (i > 0) {
-			const qx = points[i - 1][0] + ox;
-			const qy = points[i - 1][1] + oy;
-			// eraser endpoints against the stroke segment
-			if (segDist2(ax, ay, qx, qy, px, py) <= r2 || segDist2(bx, by, qx, qy, px, py) <= r2) return true;
+			const qx = points[i - 1][0] * kx + ox;
+			const qy = points[i - 1][1] * ky + oy;
+			if (segSegWithin(ax, ay, bx, by, qx, qy, px, py, r2)) return true;
 		}
+	}
+	return false;
+}
+
+/** True when any point or segment of stroke `a` comes within `dist` px of scaled stroke `b`. */
+export function strokesTouch(
+	a: readonly Point[],
+	aox: number,
+	aoy: number,
+	b: readonly Point[],
+	box: number,
+	boy: number,
+	dist: number,
+	bkx = 1,
+	bky = 1,
+): boolean {
+	if (a.length === 0 || b.length === 0) return false;
+	const ba = bbox(a, dist);
+	const bb = bbox(b, 0);
+	const bx0 = bb.x * bkx + box;
+	const by0 = bb.y * bky + boy;
+	const bx1 = (bb.x + bb.w) * bkx + box;
+	const by1 = (bb.y + bb.h) * bky + boy;
+	if (ba.x + aox + ba.w < bx0 || bx1 < ba.x + aox || ba.y + aoy + ba.h < by0 || by1 < ba.y + aoy) {
+		return false;
+	}
+	const r2 = dist * dist;
+	const stepA = Math.max(1, Math.floor(a.length / 64));
+	const stepB = Math.max(1, Math.floor(b.length / 64));
+	for (let i = 0; i < a.length; i += stepA) {
+		const iNext = Math.min(a.length - 1, i + stepA);
+		const ax = a[i][0] + aox;
+		const ay = a[i][1] + aoy;
+		const bx = a[iNext][0] + aox;
+		const by = a[iNext][1] + aoy;
+		for (let j = 0; j < b.length; j += stepB) {
+			const jNext = Math.min(b.length - 1, j + stepB);
+			const cx = b[j][0] * bkx + box;
+			const cy = b[j][1] * bky + boy;
+			const dx = b[jNext][0] * bkx + box;
+			const dy = b[jNext][1] * bky + boy;
+			if (segSegWithin(ax, ay, bx, by, cx, cy, dx, dy, r2)) return true;
+			if (jNext === b.length - 1) break;
+		}
+		if (iNext === a.length - 1) break;
 	}
 	return false;
 }

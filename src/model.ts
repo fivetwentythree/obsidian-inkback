@@ -55,17 +55,58 @@ export interface CharAnchor {
 
 /**
  * The char anchor that keeps a new stroke where it was drawn: the stroke's origin is the char's
- * top-left plus (dx, dy), so it equals (0, lineTop) now and follows the char when the line rewraps.
+ * top-left plus (kx * dx, ky * dy), so it equals (0, lineTop) now and follows the char when the
+ * line rewraps or renders at a different device typography scale.
  * Coordinates are layer px: x from the text column's left edge, y from the document top.
  */
-export function charAnchorAt(line: number, ch: number, charX: number, charY: number, lineTop: number): CharAnchor {
+export function charAnchorAt(
+	line: number,
+	ch: number,
+	charX: number,
+	charY: number,
+	lineTop: number,
+	kx = 1,
+	ky = 1,
+): CharAnchor {
 	const r = (v: number): number => Math.round(v * 10) / 10 + 0;
-	return { line, ch, dx: r(-charX), dy: r(lineTop - charY) };
+	return { line, ch, dx: r(-charX / kx), dy: r((lineTop - charY) / ky) };
 }
 
-/** Origin of a char-anchored stroke, from where its char is drawn now. */
-export function charOrigin(c: CharAnchor, charX: number, charY: number): [number, number] {
-	return [charX + c.dx, charY + c.dy];
+/** Origin of a char-anchored stroke, from where its char is drawn now at scale (kx, ky). */
+export function charOrigin(c: CharAnchor, charX: number, charY: number, kx = 1, ky = 1): [number, number] {
+	return [charX + kx * c.dx, charY + ky * c.dy];
+}
+
+/** Authoring typography metrics (CSS px) for cross-device scaling. Optional v2 metadata. */
+export interface Metrics {
+	fontSize: number;
+	lineHeight: number;
+	charWidth: number;
+}
+
+/** Compute [kx, ky] to render ink authored under `saved` metrics on a view with `cur` metrics. */
+export function inkScale(saved: Metrics | undefined, cur: Metrics): [number, number] {
+	if (!saved) return [1, 1];
+	const clamp = (v: number): number => (Number.isFinite(v) && v > 0 ? Math.min(4, Math.max(0.25, v)) : 1);
+	const kx = cur.charWidth > 0 && saved.charWidth > 0 ? cur.charWidth / saved.charWidth : cur.fontSize / saved.fontSize;
+	const ky = cur.lineHeight > 0 && saved.lineHeight > 0 ? cur.lineHeight / saved.lineHeight : cur.fontSize / saved.fontSize;
+	return [clamp(kx), clamp(ky)];
+}
+
+/** Rescale a stroke's canonical coordinates, width, and char offset by (kx, ky). */
+export function rescaleStroke(s: Stroke, kx: number, ky: number): Stroke {
+	if (kx === 1 && ky === 1) return s;
+	const kAvg = (kx + ky) / 2;
+	const out: Stroke = {
+		...s,
+		size: Math.round(s.size * kAvg * 100) / 100,
+		points: quantizePoints(s.points.map(([x, y, p]) => [x * kx, y * ky, p])),
+	};
+	if (s.char) {
+		const r = (v: number): number => Math.round(v * 10) / 10 + 0;
+		out.char = { ...s.char, dx: r(s.char.dx * kx), dy: r(s.char.dy * ky) };
+	}
+	return out;
 }
 
 export interface Stroke {
@@ -104,6 +145,7 @@ export interface ReviewMeta {
 export interface InkFile {
 	version: number;
 	contentWidth: number;
+	metrics?: Metrics;
 	strokes: Stroke[];
 	spaces: Space[];
 	review?: ReviewMeta;
@@ -196,13 +238,21 @@ const quant = (v: number, scale: number): number => Math.round(v * scale) + 0;
 const STROKE_KEYS = new Set(["id", "tool", "color", "size", "style", "anchor", "xy", "p", "points", "shape", "text", "char", "space", "round", "page"]);
 const SPACE_KEYS = new Set(["id", "after", "height"]);
 const REVIEW_KEYS = new Set(["round", "submittedAt"]);
-const FILE_KEYS = new Set(["version", "contentWidth", "strokes", "spaces", "pages", "review"]);
+const FILE_KEYS = new Set(["version", "contentWidth", "metrics", "strokes", "spaces", "pages", "review"]);
+
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+
+function setProp(o: Record<string, unknown>, k: string, v: unknown): void {
+	if (k === "__proto__") Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
+	else o[k] = v;
+}
 
 function extras(raw: Record<string, unknown>, known: Set<string>): Record<string, unknown> | undefined {
 	let out: Record<string, unknown> | undefined;
 	for (const k of Object.keys(raw)) {
 		if (known.has(k)) continue;
-		(out ??= {})[k] = raw[k];
+		out ??= {};
+		setProp(out, k, raw[k]);
 	}
 	return out;
 }
@@ -299,6 +349,21 @@ export function parseInk(text: string | null | undefined): InkFile {
 	if (!isObj(raw) || !Array.isArray(raw.strokes)) return { ...ink, malformed: true };
 	if (isNum(raw.version)) ink.version = raw.version;
 	if (isNum(raw.contentWidth) && raw.contentWidth > 0) ink.contentWidth = raw.contentWidth;
+	if (
+		isObj(raw.metrics) &&
+		isNum(raw.metrics.fontSize) &&
+		raw.metrics.fontSize > 0 &&
+		isNum(raw.metrics.lineHeight) &&
+		raw.metrics.lineHeight > 0 &&
+		isNum(raw.metrics.charWidth) &&
+		raw.metrics.charWidth > 0
+	) {
+		ink.metrics = {
+			fontSize: round(raw.metrics.fontSize, 2),
+			lineHeight: round(raw.metrics.lineHeight, 2),
+			charWidth: round(raw.metrics.charWidth, 2),
+		};
+	}
 
 	const ids = new Set<string>();
 	for (const sp of Array.isArray(raw.spaces) ? (raw.spaces as unknown[]) : []) {
@@ -412,7 +477,7 @@ export function serializeStroke(s: Stroke): Record<string, unknown> {
 	if (s.char && !s.text) out.char = { line: s.char.line, ch: s.char.ch, dx: round(s.char.dx, 1), dy: round(s.char.dy, 1) };
 	if (s.space) out.space = s.space;
 	if (s.round) out.round = s.round;
-	if (s.extra) for (const [k, v] of Object.entries(s.extra)) if (!(k in out)) out[k] = v;
+	if (s.extra) for (const [k, v] of Object.entries(s.extra)) if (!hasOwn(out, k)) setProp(out, k, v);
 	return out;
 }
 
@@ -420,8 +485,15 @@ export function serializeInk(ink: InkFile): string {
 	const out: Record<string, unknown> = {
 		version: INK_VERSION,
 		contentWidth: round(ink.contentWidth || 0, 2),
-		strokes: ink.strokes.map(serializeStroke),
 	};
+	if (ink.metrics) {
+		out.metrics = {
+			fontSize: round(ink.metrics.fontSize, 2),
+			lineHeight: round(ink.metrics.lineHeight, 2),
+			charWidth: round(ink.metrics.charWidth, 2),
+		};
+	}
+	out.strokes = ink.strokes.map(serializeStroke);
 	if (ink.spaces.length > 0) {
 		out.spaces = ink.spaces.map((sp) => {
 			const o: Record<string, unknown> = {
@@ -429,7 +501,7 @@ export function serializeInk(ink: InkFile): string {
 				after: sp.after === "end" ? "end" : { line: sp.after.line, hash: sp.after.hash },
 				height: Math.ceil(sp.height),
 			};
-			if (sp.extra) for (const [k, v] of Object.entries(sp.extra)) if (!(k in o)) o[k] = v;
+			if (sp.extra) for (const [k, v] of Object.entries(sp.extra)) if (!hasOwn(o, k)) setProp(o, k, v);
 			return o;
 		});
 	}
@@ -437,10 +509,10 @@ export function serializeInk(ink: InkFile): string {
 		const rv: Record<string, unknown> = {};
 		if (ink.review.round !== undefined) rv.round = ink.review.round;
 		if (ink.review.submittedAt !== undefined) rv.submittedAt = ink.review.submittedAt;
-		if (ink.review.extra) for (const [k, v] of Object.entries(ink.review.extra)) if (!(k in rv)) rv[k] = v;
+		if (ink.review.extra) for (const [k, v] of Object.entries(ink.review.extra)) if (!hasOwn(rv, k)) setProp(rv, k, v);
 		out.review = rv;
 	}
-	if (ink.extra) for (const [k, v] of Object.entries(ink.extra)) if (!(k in out)) out[k] = v;
+	if (ink.extra) for (const [k, v] of Object.entries(ink.extra)) if (!hasOwn(out, k)) setProp(out, k, v);
 	return JSON.stringify(out);
 }
 

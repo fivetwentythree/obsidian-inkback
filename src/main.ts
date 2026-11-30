@@ -4,7 +4,7 @@ import { InkLayer, registerInk } from "./editor";
 import type { InkHost } from "./host";
 import { paletteFor, toolForPointer } from "./input";
 import { registerReading } from "./reading";
-import { applyLineEdit, approveEdit, drawRound, reviewState, type ReviewState } from "./review";
+import { applyLineEdit, approveEdit, reviewState, type ReviewState } from "./review";
 import {
 	HIGHLIGHTER_COLORS,
 	InkbackSettingTab,
@@ -46,7 +46,7 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 		const { vault, workspace, metadataCache } = this.app;
 		this.registerEvent(vault.on("modify", (f) => void this.store.onChange(f)));
 		this.registerEvent(vault.on("create", (f) => void this.store.onChange(f)));
-		this.registerEvent(vault.on("delete", (f) => this.store.onDelete(f)));
+		this.registerEvent(vault.on("delete", (f) => void this.store.onDelete(f)));
 		this.registerEvent(vault.on("rename", (f, old) => void this.store.onRename(f, old)));
 		this.registerEvent(
 			metadataCache.on("changed", (file) => {
@@ -148,20 +148,24 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 		if (view.file) this.store.get(view.file.path).redo();
 	}
 
-	/** Write the sidecar now and stamp the round, so the agent does not wait on the save delay. */
+	/** Write the sidecar now and stamp the round, saving unsaved note edits first. */
 	async send(view: MarkdownView): Promise<boolean> {
 		const file = view.file;
 		if (!file) return false;
 		const doc = this.store.get(file.path);
-		await this.store.load(doc);
-		if (doc.ink.strokes.length === 0 && doc.ink.spaces.length === 0) {
-			// Erasing the last stroke is still a change to save.
-			if (this.store.isPending(doc)) await this.store.flush(doc);
+		const res = await this.store.send(
+			doc,
+			this.reviewFor(file.path),
+			view.getMode() === "source" ? () => view.save() : undefined,
+		);
+		if (res === "empty") {
 			new Notice("No ink on this note yet.");
 			return false;
 		}
-		doc.setReview({ round: drawRound(this.reviewFor(file.path)), submittedAt: new Date().toISOString() });
-		await this.store.flush(doc);
+		if (res === "no-new-ink") {
+			new Notice("No new ink for this round yet.");
+			return false;
+		}
 		return true;
 	}
 
@@ -179,6 +183,7 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 				return true;
 			}
 			ed.replaceRange(edit.insert, { line: edit.line, ch: edit.ch }, { line: edit.line, ch: edit.ch + edit.deleteCount });
+			await view.save();
 			return true;
 		}
 		let already = false;

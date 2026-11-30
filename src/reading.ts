@@ -10,7 +10,7 @@ import { MarkdownPostProcessorContext, MarkdownRenderChild } from "obsidian";
 import { spaceSlots } from "./blocks";
 import { strokePath } from "./geometry";
 import type { InkHost } from "./host";
-import { arrayLines, resolveAnchor, splitLines } from "./model";
+import { arrayLines, inkScale, resolveAnchor, splitLines } from "./model";
 import { isEarlierRound } from "./review";
 import type { InkDoc } from "./store";
 
@@ -82,6 +82,10 @@ class InkSection extends MarkdownRenderChild {
 		const L1 = info.lineEnd;
 		const review = this.host.reviewFor(this.doc.notePath);
 		const mode = this.host.settings.earlierRounds;
+		const cs = getComputedStyle(el);
+		const fontSize = parseFloat(cs.fontSize) || 16;
+		const lineHeight = parseFloat(cs.lineHeight) || fontSize * 1.5;
+		const [kx, ky] = inkScale(ink.metrics, { fontSize, lineHeight, charWidth: 0 });
 
 		const paint = (parent: SVGElement, s: (typeof ink.strokes)[number], ox: number, oy: number): void => {
 			const spec = strokePath(s, 0, 0);
@@ -96,7 +100,8 @@ class InkSection extends MarkdownRenderChild {
 				p.setAttribute("stroke-width", String(s.size));
 				if (spec.dash) p.setAttribute("stroke-dasharray", spec.dash);
 			}
-			p.setAttribute("transform", `translate(${ox} ${oy})`);
+			const tf = kx === 1 && ky === 1 ? `translate(${ox} ${oy})` : `translate(${ox} ${oy}) scale(${kx} ${ky})`;
+			p.setAttribute("transform", tf);
 			if (isEarlierRound(s.round, review)) p.classList.add("inkback-earlier");
 			if (s.tool === "highlighter") p.classList.add("inkback-hl-stroke");
 			parent.appendChild(p);
@@ -121,7 +126,7 @@ class InkSection extends MarkdownRenderChild {
 			if (nested) host.insertBefore(band, nested);
 			else host.appendChild(band);
 			if (li) band.setCssProps({ "--inkback-band-shift": `${box.left - band.getBoundingClientRect().left}px` });
-			band.setCssProps({ "--inkback-space-h": `${space.height}px` });
+			band.setCssProps({ "--inkback-space-h": `${Math.ceil(space.height * ky)}px` });
 			const layer = svg("svg", "inkback-layer inkback-band-layer");
 			layer.classList.toggle("inkback-dim", mode === "dim");
 			layer.classList.toggle("inkback-hide", mode === "hide");

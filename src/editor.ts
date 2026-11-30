@@ -15,9 +15,9 @@ import { EditorView, Decoration, DecorationSet, PluginValue, ViewPlugin, ViewUpd
 import { EditorState, Extension, RangeSetBuilder, StateEffect, StateField, Text } from "@codemirror/state";
 import { editorInfoField, setIcon, setTooltip } from "obsidian";
 import { spaceSlots } from "./blocks";
-import { bbox, hitsStroke, strokePath } from "./geometry";
+import { bbox, hitsStroke, strokePath, strokesTouch } from "./geometry";
 import type { InkHost } from "./host";
-import { Anchor, CharAnchor, LineSource, Point, SPACE_MAX_HEIGHT, SPACE_MIN_HEIGHT, Space, Stroke, charAnchorAt, charOrigin, hashLine, newId, quantizePoints, resolveAnchor } from "./model";
+import { Anchor, CharAnchor, LineSource, Metrics, Point, SPACE_MAX_HEIGHT, SPACE_MIN_HEIGHT, Space, Stroke, TextRange, charAnchorAt, charOrigin, hashLine, inkScale, newId, quantizePoints, resolveAnchor } from "./model";
 import { blocksTouch } from "./input";
 import { drawRound, isEarlierRound } from "./review";
 import type { InkTool } from "./settings";
@@ -29,6 +29,17 @@ const GROW_ZONE = 40;
 const GROW_ROOM = 80;
 /** A new space starts small and grows as ink nears its bottom edge. */
 const SPACE_START_HEIGHT = 160;
+/** Horizontal tolerance (px at 1x) for treating a stroke point as sitting over rendered text. */
+const MARGIN_TOL = 12;
+/** Tight vertical tolerance (px) so tall margin ascenders do not bleed into adjacent longer lines. */
+const TEXT_TOL_Y = 2;
+const HL_SAMPLE_STEP = 8;
+const HL_MAX_SAMPLES = 80;
+const SMALL_MARK_PX = 18;
+const SMALL_JOIN_PX = 14;
+const TOUCH_JOIN_PX = 6;
+const MARGIN_JOIN_X = 36;
+const MARGIN_LINE_Y = 30;
 
 export function textLines(doc: Text): LineSource {
 	return { count: doc.lines, get: (i) => doc.line(i + 1).text };
@@ -151,6 +162,13 @@ interface Measured {
 	geo: Geometry;
 	origins: Map<string, [number, number]>;
 	spaceTops: Map<string, [number, number]>;
+	scale: [number, number];
+}
+
+interface StrokePos {
+	linePos: number;
+	charPos?: number;
+	textRange?: [number, number];
 }
 
 function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, cls?: string): SVGElementTagNameMap[K] {
@@ -185,7 +203,10 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	private doc: InkDoc | null = null;
 	private path: string | null = null;
 	private unsubscribe: (() => void) | null = null;
-	private readonly pos = new Map<string, number>();
+	private readonly pos = new Map<string, StrokePos>();
+	/** Remote anchors that did not resolve "exact" against this note buffer yet (e.g. .json synced before .md). */
+	private readonly staleRemote = new Set<string>();
+	private readonly staleRemoteSpaces = new Set<string>();
 	private readonly els = new Map<string, { el: SVGPathElement; stroke: Stroke; transform: string }>();
 	private geo: Geometry = { left: 0, top: 0, width: 0, height: 0 };
 	private readonly resized: ResizeObserver;
@@ -194,6 +215,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	private blanked = false;
 	private origins = new Map<string, [number, number]>();
 	private spaceTops = new Map<string, [number, number]>();
+	private scale: [number, number] = [1, 1];
 	private drawing: Drawing | null = null;
 	private frame = 0;
 	private resize: { id: string; pointerId: number; startY: number; startH: number; h: number } | null = null;
@@ -266,6 +288,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		this.doc = null;
 		this.path = null;
 		this.pos.clear();
+		this.staleRemote.clear();
+		this.staleRemoteSpaces.clear();
 		for (const { el } of this.els.values()) el.remove();
 		this.els.clear();
 		this.pushSpaces([]);
@@ -286,7 +310,18 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		if (u.docChanged) {
 			const user = u.transactions.some((t) => t.isUserEvent("input") || t.isUserEvent("delete") || t.isUserEvent("move") || t.isUserEvent("undo") || t.isUserEvent("redo"));
 			if (!user && this.doc) this.afterExternalEdit(u, this.doc);
-			else for (const [id, p] of this.pos) this.pos.set(id, u.changes.mapPos(p, 1));
+			else {
+				for (const [id, entry] of this.pos) {
+					const next: StrokePos = { linePos: u.changes.mapPos(entry.linePos, 1) };
+					if (entry.charPos !== undefined) next.charPos = u.changes.mapPos(entry.charPos, 1);
+					if (entry.textRange !== undefined) {
+						const from = u.changes.mapPos(entry.textRange[0], 1);
+						const to = u.changes.mapPos(entry.textRange[1], -1);
+						next.textRange = [from, Math.max(from, to)];
+					}
+					this.pos.set(id, next);
+				}
+			}
 			if (user && this.doc) {
 				this.doc.claim(this);
 				this.host.store.scheduleSave(this.doc);
@@ -339,25 +374,69 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const text = this.view.state.doc;
 		const src = textLines(text);
 		const live = new Set(doc.ink.strokes.map((s) => s.id));
-		for (const id of [...this.pos.keys()]) if (!live.has(id)) this.pos.delete(id);
+		for (const id of [...this.pos.keys()]) {
+			if (!live.has(id)) {
+				this.pos.delete(id);
+				this.staleRemote.delete(id);
+			}
+		}
 		for (const s of doc.ink.strokes) {
 			if (s.space) continue;
-			if (reason !== "local" || !this.pos.has(s.id)) this.pos.set(s.id, this.resolvePos(text, src, s.anchor));
+			if (reason !== "local" || !this.pos.has(s.id)) {
+				const resolved = this.resolveStrokePos(text, src, s);
+				this.pos.set(s.id, resolved.pos);
+				if (reason !== "local") {
+					if (resolved.exact) this.staleRemote.delete(s.id);
+					else this.staleRemote.add(s.id);
+				} else {
+					this.staleRemote.delete(s.id);
+				}
+			}
 		}
+		const liveSpaces = new Set(doc.ink.spaces.map((sp) => sp.id));
+		for (const id of [...this.staleRemoteSpaces]) if (!liveSpaces.has(id)) this.staleRemoteSpaces.delete(id);
 		const known = new Map(this.view.state.field(spacesField, false)?.spaces.map((s) => [s.id, s]) ?? []);
+		const ky = this.currentScale(doc)[1];
 		this.pushSpaces(
 			doc.ink.spaces.map((sp) => {
+				const h = Math.round(sp.height * ky);
+				if (sp.after === "end") {
+					this.staleRemoteSpaces.delete(sp.id);
+					return { id: sp.id, pos: null, height: h };
+				}
 				const k = known.get(sp.id);
-				const pos = sp.after === "end" ? null : reason === "local" && k ? k.pos : this.resolvePos(text, src, sp.after);
-				return { id: sp.id, pos, height: sp.height };
+				if (reason === "local" && k) return { id: sp.id, pos: k.pos, height: h };
+				const [ln, status] = resolveAnchor(src, sp.after.line, sp.after.hash);
+				if (reason !== "local") {
+					if (status === "exact") this.staleRemoteSpaces.delete(sp.id);
+					else this.staleRemoteSpaces.add(sp.id);
+				} else {
+					this.staleRemoteSpaces.delete(sp.id);
+				}
+				return { id: sp.id, pos: text.line(Math.min(ln, text.lines - 1) + 1).from, height: h };
 			}),
 		);
 		this.scheduleRender();
 	}
 
-	private resolvePos(text: Text, src: LineSource, a: Anchor): number {
-		const [ln] = resolveAnchor(src, a.line, a.hash);
-		return text.line(Math.min(ln, text.lines - 1) + 1).from;
+	private resolveStrokePos(text: Text, src: LineSource, s: Stroke): { pos: StrokePos; exact: boolean } {
+		const [ln, status] = resolveAnchor(src, s.anchor.line, s.anchor.hash);
+		const line = text.line(Math.min(ln, text.lines - 1) + 1);
+		const delta = ln - s.anchor.line;
+		const pos: StrokePos = { linePos: line.from };
+		if (s.char) {
+			const cln = Math.min(Math.max(0, s.char.line + delta), text.lines - 1);
+			const cl = text.line(cln + 1);
+			pos.charPos = Math.min(cl.from + s.char.ch, cl.to);
+		}
+		if (s.text) {
+			const from = Math.min(line.from + s.text.ch, line.to);
+			const eln = Math.min(Math.max(ln, s.text.endLine + delta), text.lines - 1);
+			const el = text.line(eln + 1);
+			const to = Math.max(from, Math.min(el.from + s.text.endCh, el.to));
+			pos.textRange = [from, to];
+		}
+		return { pos, exact: status === "exact" };
 	}
 
 	private pushSpaces(spaces: SpacePos[]): void {
@@ -397,38 +476,136 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const oldSpaces = u.startState.field(spacesField, false)?.spaces ?? [];
 		if (this.blanked) {
 			this.blanked = false;
-			for (const s of doc.ink.strokes) if (!s.space) this.pos.set(s.id, this.resolvePos(text, src, s.anchor));
-			this.pushSpaces(doc.ink.spaces.map((sp) => ({ id: sp.id, pos: sp.after === "end" ? null : this.resolvePos(text, src, sp.after), height: sp.height })));
+			for (const s of doc.ink.strokes) {
+				if (s.space) continue;
+				const r = this.resolveStrokePos(text, src, s);
+				this.pos.set(s.id, r.pos);
+				if (r.exact) this.staleRemote.delete(s.id);
+				else this.staleRemote.add(s.id);
+			}
+			const ky = this.currentScale(doc)[1];
+			this.pushSpaces(
+				doc.ink.spaces.map((sp) => {
+					const h = Math.round(sp.height * ky);
+					if (sp.after === "end") return { id: sp.id, pos: null, height: h };
+					const [ln, status] = resolveAnchor(src, sp.after.line, sp.after.hash);
+					if (status === "exact") this.staleRemoteSpaces.delete(sp.id);
+					else this.staleRemoteSpaces.add(sp.id);
+					return { id: sp.id, pos: text.line(Math.min(ln, text.lines - 1) + 1).from, height: h };
+				}),
+			);
 			return;
 		}
-		const follow = (p: number): number => {
+		let fullReplace = false;
+		u.changes.iterChangedRanges((fromA, toA) => {
+			if (fromA === 0 && toA === old.length) fullReplace = true;
+		});
+		const followLine = (p: number): { from: number; moved: boolean } => {
 			const was = old.lineAt(Math.min(p, old.length));
 			const now = text.lineAt(Math.min(u.changes.mapPos(p, 1), text.length));
-			return now.text === was.text ? now.from : this.resolvePos(text, src, { line: was.number - 1, hash: hashLine(was.text) });
+			if (now.text === was.text) return { from: now.from, moved: false };
+			const [ln, status] = resolveAnchor(src, fullReplace ? was.number - 1 : now.number - 1, hashLine(was.text));
+			if (status !== "clamped") return { from: text.line(Math.min(ln, text.lines - 1) + 1).from, moved: true };
+			return { from: fullReplace ? text.line(Math.min(ln, text.lines - 1) + 1).from : now.from, moved: false };
 		};
-		for (const [id, p] of this.pos) this.pos.set(id, follow(p));
-		if (oldSpaces.length) this.pushSpaces(oldSpaces.map((sp) => (sp.pos === null ? sp : { ...sp, pos: follow(sp.pos) })));
+		for (const s of doc.ink.strokes) {
+			if (s.space) continue;
+			if (this.staleRemote.has(s.id)) {
+				const r = this.resolveStrokePos(text, src, s);
+				this.pos.set(s.id, r.pos);
+				if (r.exact) this.staleRemote.delete(s.id);
+				continue;
+			}
+			const entry = this.pos.get(s.id);
+			if (!entry) continue;
+			const was = old.lineAt(Math.min(entry.linePos, old.length));
+			const followed = followLine(entry.linePos);
+			const nextLine = text.lineAt(Math.min(followed.from, text.length));
+			const next: StrokePos = { linePos: nextLine.from };
+			if (entry.charPos !== undefined) {
+				if (nextLine.text === was.text && entry.charPos >= was.from && entry.charPos <= was.to) {
+					next.charPos = Math.min(nextLine.from + (entry.charPos - was.from), nextLine.to);
+				} else if (followed.moved && entry.charPos >= was.from && entry.charPos <= was.to) {
+					next.charPos = Math.min(nextLine.from + (entry.charPos - was.from), nextLine.to);
+				} else if (!fullReplace) {
+					next.charPos = u.changes.mapPos(entry.charPos, 1);
+				} else {
+					const oldCharLine = old.lineAt(Math.min(entry.charPos, old.length));
+					const off = entry.charPos - oldCharLine.from;
+					next.charPos = Math.min(nextLine.from + off, nextLine.to);
+				}
+			}
+			if (entry.textRange !== undefined) {
+				const [trFrom, trTo] = entry.textRange;
+				if ((nextLine.text === was.text || followed.moved) && trFrom >= was.from && trTo <= was.to) {
+					const a = Math.min(nextLine.from + (trFrom - was.from), nextLine.to);
+					const b = Math.min(nextLine.from + (trTo - was.from), nextLine.to);
+					next.textRange = [a, Math.max(a, b)];
+				} else if (!fullReplace) {
+					const a = u.changes.mapPos(trFrom, 1);
+					const b = u.changes.mapPos(trTo, -1);
+					next.textRange = [a, Math.max(a, b)];
+				} else {
+					const a = Math.min(nextLine.from + Math.max(0, trFrom - was.from), nextLine.to);
+					const b = Math.min(nextLine.from + Math.max(0, trTo - was.from), nextLine.to);
+					next.textRange = [a, Math.max(a, b)];
+				}
+			}
+			this.pos.set(s.id, next);
+		}
+		if (oldSpaces.length) {
+			const spaceById = new Map(doc.ink.spaces.map((sp) => [sp.id, sp]));
+			this.pushSpaces(
+				oldSpaces.map((sp) => {
+					if (sp.pos === null) return sp;
+					const model = spaceById.get(sp.id);
+					if (model && model.after !== "end" && this.staleRemoteSpaces.has(sp.id)) {
+						const [ln, status] = resolveAnchor(src, model.after.line, model.after.hash);
+						if (status === "exact") this.staleRemoteSpaces.delete(sp.id);
+						return { ...sp, pos: text.line(Math.min(ln, text.lines - 1) + 1).from };
+					}
+					return { ...sp, pos: followLine(sp.pos).from };
+				}),
+			);
+		}
 	}
 
 	/** Write each stroke's and space's anchor from where it sits in `state`. */
 	private anchorsFrom(doc: InkDoc, state: EditorState): void {
 		const text = state.doc;
 		for (const s of doc.ink.strokes) {
-			const p = this.pos.get(s.id);
-			if (p === undefined || s.space) continue;
-			const line = text.lineAt(Math.min(p, text.length));
+			if (s.space || this.staleRemote.has(s.id)) continue;
+			const entry = this.pos.get(s.id);
+			if (!entry) continue;
+			if (s.text && entry.textRange) {
+				const from = Math.min(entry.textRange[0], text.length);
+				const to = Math.max(from, Math.min(entry.textRange[1], text.length));
+				const sl = text.lineAt(from);
+				const el = text.lineAt(to);
+				s.anchor = { line: sl.number - 1, hash: hashLine(sl.text) };
+				s.text = { ch: from - sl.from, endLine: el.number - 1, endCh: to - el.from };
+				continue;
+			}
+			const line = text.lineAt(Math.min(entry.linePos, text.length));
 			const n = line.number - 1;
 			const delta = n - s.anchor.line;
-			if (delta !== 0) {
-				if (s.char) s.char = { ...s.char, line: s.char.line + delta };
-				if (s.text) s.text = { ...s.text, endLine: s.text.endLine + delta };
+			if (s.char) {
+				if (entry.charPos !== undefined) {
+					const cp = Math.min(entry.charPos, text.length);
+					const cl = text.lineAt(cp);
+					s.char = { ...s.char, line: cl.number - 1, ch: cp - cl.from };
+				} else if (delta !== 0) {
+					s.char = { ...s.char, line: s.char.line + delta };
+				}
 			}
+			if (s.text && delta !== 0) s.text = { ...s.text, endLine: s.text.endLine + delta };
 			s.anchor = { line: n, hash: hashLine(line.text) };
 		}
 		const field = state.field(spacesField, false);
 		if (!field) return;
 		const byId = new Map(field.spaces.map((s) => [s.id, s]));
 		for (const sp of doc.ink.spaces) {
+			if (this.staleRemoteSpaces.has(sp.id)) continue;
 			const f = byId.get(sp.id);
 			if (!f || f.pos === null || sp.after === "end") continue;
 			const line = text.lineAt(Math.min(f.pos, text.length));
@@ -490,11 +667,29 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		return out;
 	}
 
+	private readMetrics(view: EditorView): Metrics {
+		const cs = getComputedStyle(view.contentDOM);
+		const fontSize = parseFloat(cs.fontSize) || 16;
+		const lineHeight = view.defaultLineHeight || parseFloat(cs.lineHeight) || fontSize * 1.5;
+		const charWidth = view.defaultCharacterWidth || fontSize * 0.55;
+		return {
+			fontSize: Math.round(fontSize * 100) / 100,
+			lineHeight: Math.round(lineHeight * 100) / 100,
+			charWidth: Math.round(charWidth * 100) / 100,
+		};
+	}
+
+	private currentScale(doc: InkDoc | null): [number, number] {
+		return inkScale(doc?.ink.metrics, this.readMetrics(this.view));
+	}
+
 	private measure(view: EditorView): Measured {
 		const geo = this.readGeometry();
 		const spaceTops = this.spaceTopsNow(view);
 		const origins = new Map<string, [number, number]>();
 		const doc = this.doc;
+		const scale = inkScale(doc?.ink.metrics, this.readMetrics(view));
+		const [kx, ky] = scale;
 		if (doc) {
 			const text = view.state.doc;
 			const sx = view.scaleX || 1;
@@ -506,36 +701,46 @@ export class InkLayer implements PluginValue, AnchorOwner {
 					if (t) origins.set(s.id, [0, t[0]]);
 					continue;
 				}
-				const p = this.pos.get(s.id);
-				if (p === undefined) continue;
-				const lineFrom = text.lineAt(Math.min(p, text.length)).from;
+				const entry = this.pos.get(s.id);
+				if (entry === undefined) continue;
+				const lineFrom = text.lineAt(Math.min(entry.linePos, text.length)).from;
 				const top = view.lineBlockAt(lineFrom).top;
 				let ox = 0;
 				let oy = top;
 				if (s.char) {
-					const ln = text.lineAt(lineFrom).number - 1 + (s.char.line - s.anchor.line);
-					if (ln >= 0 && ln < text.lines) {
-						const line = text.line(ln + 1);
-						const c = view.coordsAtPos(Math.min(line.from + s.char.ch, line.to), 1);
+					let targetPos: number | null = null;
+					if (entry.charPos !== undefined) {
+						targetPos = Math.min(entry.charPos, text.length);
+					} else {
+						const ln = text.lineAt(lineFrom).number - 1 + (s.char.line - s.anchor.line);
+						if (ln >= 0 && ln < text.lines) {
+							const line = text.line(ln + 1);
+							targetPos = Math.min(line.from + s.char.ch, line.to);
+						}
+					}
+					if (targetPos !== null) {
+						const c = view.coordsAtPos(targetPos, 1);
 						if (c) {
 							if (originX === null) {
 								const cRect = view.contentDOM.getBoundingClientRect();
 								originX = cRect.left + (parseFloat(getComputedStyle(view.contentDOM).paddingLeft) || 0);
 							}
-							[ox, oy] = charOrigin(s.char, (c.left - originX) / sx, (c.top - view.documentTop) / sy);
+							[ox, oy] = charOrigin(s.char, (c.left - originX) / sx, (c.top - view.documentTop) / sy, kx, ky);
 						}
 					}
 				}
 				origins.set(s.id, [ox, oy]);
 			}
 		}
-		return { geo, origins, spaceTops };
+		return { geo, origins, spaceTops, scale };
 	}
 
 	private write(m: Measured): void {
 		this.geo = m.geo;
 		this.origins = m.origins;
 		this.spaceTops = m.spaceTops;
+		this.scale = m.scale;
+		const [kx, ky] = m.scale;
 		this.applyGeometry();
 		const doc = this.doc;
 		const strokes = doc?.ink.strokes ?? [];
@@ -559,7 +764,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 				rec = { el, stroke: s, transform: "" };
 				this.els.set(s.id, rec);
 			}
-			const tf = `translate(${o[0]} ${o[1]})`;
+			const tf = kx === 1 && ky === 1 ? `translate(${o[0]} ${o[1]})` : `translate(${o[0]} ${o[1]}) scale(${kx} ${ky})`;
 			if (rec.transform !== tf) {
 				rec.el.setAttribute("transform", tf);
 				rec.transform = tf;
@@ -611,6 +816,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		this.geo = fresh.geo;
 		this.origins = fresh.origins;
 		this.spaceTops = fresh.spaceTops;
+		this.scale = fresh.scale;
 		this.applyGeometry();
 		const pt = this.toLayer(e);
 		if (tool === "space") {
@@ -732,11 +938,12 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	private eraseTo(x: number, y: number): void {
 		const d = this.drawing;
 		if (!d || !this.doc) return;
+		const [kx, ky] = this.scale;
 		for (const s of this.doc.ink.strokes) {
 			if (d.erased.has(s.id)) continue;
 			const o = this.origins.get(s.id);
 			if (!o) continue;
-			if (hitsStroke(s.points, s.size, o[0], o[1], d.lastX, d.lastY, x, y, ERASER_RADIUS)) d.erased.add(s.id);
+			if (hitsStroke(s.points, s.size, o[0], o[1], d.lastX, d.lastY, x, y, ERASER_RADIUS, kx, ky)) d.erased.add(s.id);
 		}
 		d.lastX = x;
 		d.lastY = y;
@@ -753,51 +960,307 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const base = this.liveStroke(d);
 		const text = this.view.state.doc;
 		const round = drawRound(this.host.reviewFor(doc.notePath));
+		const view = this.view;
+		const curMetrics = this.readMetrics(view);
+		if (!doc.ink.metrics && doc.ink.strokes.length === 0) {
+			doc.ink.metrics = curMetrics;
+			if (this.geo.width > 0) doc.ink.contentWidth = this.geo.width;
+		}
+		const scale = inkScale(doc.ink.metrics, curMetrics);
+		this.scale = scale;
+		const [kx, ky] = scale;
+		const kAvg = (kx + ky) / 2;
+		const canonSize = Math.round((base.size / kAvg) * 100) / 100;
+		const toCanon = (pts: readonly Point[], top: number): Point[] => quantizePoints(pts.map(([x, y, p]) => [x / kx, (y - top) / ky, p]));
+
 		const sp = this.spaceAt(d.points[0][1]);
-		let stroke: Stroke;
 		if (sp) {
 			const [id, top, h] = sp;
 			const space = doc.ink.spaces.find((s) => s.id === id);
 			const after: Anchor = space && space.after !== "end" ? space.after : { line: text.lines - 1, hash: hashLine(text.line(text.lines).text) };
-			stroke = { ...base, id: newId(), anchor: { ...after }, points: quantizePoints(d.points.map(([x, y, p]) => [x, y - top, p])), space: id, round };
-			const bottom = Math.max(...stroke.points.map((p) => p[1])) + stroke.size / 2;
+			const stroke: Stroke = { ...base, size: canonSize, id: newId(), anchor: { ...after }, points: toCanon(d.points, top), space: id, round };
+			let maxY = -Infinity;
+			for (const p of stroke.points) if (p[1] > maxY) maxY = p[1];
+			const bottom = maxY + stroke.size / 2;
 			doc.addStrokes([stroke]);
-			if (bottom > h - GROW_ZONE) doc.resizeSpace(id, Math.min(SPACE_MAX_HEIGHT, Math.ceil(bottom + GROW_ROOM)));
+			if (bottom > h / ky - GROW_ZONE) doc.resizeSpace(id, Math.min(SPACE_MAX_HEIGHT, Math.ceil(bottom + GROW_ROOM)));
 			return;
 		}
-		const box = bbox(d.points);
-		const cy = Math.max(0, box.y + box.h / 2);
-		const blk = this.view.lineBlockAtHeight(cy);
-		const line = text.lineAt(Math.min(blk.from, text.length));
-		const top = this.view.lineBlockAt(line.from).top;
-		stroke = {
-			...base,
-			id: newId(),
-			anchor: { line: line.number - 1, hash: hashLine(line.text) },
-			points: quantizePoints(d.points.map(([x, y, p]) => [x, y - top, p])),
-			round,
-		};
-		const char = this.charUnder(line.from, line.to, box.x, cy, line.number - 1, top);
-		if (char) stroke.char = char;
-		this.pos.set(stroke.id, line.from);
-		doc.addStrokes([stroke]);
-	}
-
-	/**
-	 * The char at the stroke's left edge on the row it was drawn over, as a char anchor that leaves
-	 * the stroke where it is now. When the line later wraps differently, the stroke follows that char.
-	 */
-	private charUnder(from: number, to: number, x: number, y: number, line: number, lineTop: number): CharAnchor | null {
-		const view = this.view;
 		const sx = view.scaleX || 1;
 		const sy = view.scaleY || 1;
 		const cRect = view.contentDOM.getBoundingClientRect();
 		const originX = cRect.left + (parseFloat(getComputedStyle(view.contentDOM).paddingLeft) || 0);
-		const hit = view.posAtCoords({ x: originX + Math.max(0, x) * sx, y: view.documentTop + y * sy }, false);
+		const tolX = Math.max(8, curMetrics.charWidth * 1.5);
+
+		if (base.tool === "highlighter") {
+			const hl = this.highlighterTextRange(d.points, originX, sx, sy, tolX);
+			if (hl) {
+				const top = view.lineBlockAt(hl.startLineFrom).top;
+				const startLine = text.lineAt(hl.startLineFrom);
+				const stroke: Stroke = {
+					...base,
+					size: canonSize,
+					id: newId(),
+					anchor: { line: startLine.number - 1, hash: hashLine(startLine.text) },
+					points: toCanon(d.points, top),
+					text: hl.text,
+					round,
+				};
+				this.pos.set(stroke.id, { linePos: startLine.from, textRange: [hl.from, hl.to] });
+				doc.addStrokes([stroke]);
+				return;
+			}
+		}
+
+		const box = bbox(d.points);
+		const cy = Math.max(0, box.y + box.h / 2);
+		const midBlk = view.lineBlockAtHeight(cy);
+		const midLine = text.lineAt(Math.min(midBlk.from, text.length));
+		const pStart = d.points[0];
+		const pEnd = d.points[d.points.length - 1];
+		const startHit = this.textHitAt(pStart[0], pStart[1], originX, sx, sy, tolX, TEXT_TOL_Y);
+		const endHit = this.textHitAt(pEnd[0], pEnd[1], originX, sx, sy, tolX, TEXT_TOL_Y);
+		const overMid = this.overTextSummary(d.points, midLine.from, midLine.to, originX, sx, sy, tolX);
+		const isMargin = overMid.onMidLine === 0 && overMid.fraction < 0.5;
+		const reachesMargin = (startHit === null) !== (endHit === null);
+
+		if (base.tool === "pen") {
+			const related = this.findRelatedStroke(doc, d.points, box, isMargin, round, scale, curMetrics);
+			if (related) {
+				const line = text.lineAt(Math.min(related.pos.linePos, text.length));
+				const top = view.lineBlockAt(line.from).top;
+				const stroke: Stroke = {
+					...base,
+					size: canonSize,
+					id: newId(),
+					anchor: { line: line.number - 1, hash: hashLine(line.text) },
+					points: toCanon(d.points, top),
+					round,
+				};
+				const entry: StrokePos = { linePos: line.from };
+				// Keep every stroke in a cluster in one rigid frame: over-text companions share `char`; margin/arrows stay line-anchored.
+				if (related.stroke.char && !isMargin && !reachesMargin) {
+					stroke.char = { ...related.stroke.char };
+					entry.charPos = related.pos.charPos;
+				}
+				this.pos.set(stroke.id, entry);
+				doc.addStrokes([stroke]);
+				return;
+			}
+		}
+
+		// A single cross-line stroke spanning between text and margin anchors to its text-side end.
+		let anchorY = cy;
+		if (!isMargin && startHit !== null && endHit === null) anchorY = Math.max(0, pStart[1]);
+		else if (!isMargin && startHit === null && endHit !== null) anchorY = Math.max(0, pEnd[1]);
+		const blk = view.lineBlockAtHeight(anchorY);
+		const line = text.lineAt(Math.min(blk.from, text.length));
+		const top = view.lineBlockAt(line.from).top;
+		const stroke: Stroke = {
+			...base,
+			size: canonSize,
+			id: newId(),
+			anchor: { line: line.number - 1, hash: hashLine(line.text) },
+			points: toCanon(d.points, top),
+			round,
+		};
+		const entry: StrokePos = { linePos: line.from };
+		if (!isMargin && !reachesMargin) {
+			const charHit = this.charUnder(line.from, line.to, box, cy, line.number - 1, top, originX, sx, sy, tolX, kx, ky);
+			if (charHit) {
+				stroke.char = charHit.char;
+				entry.charPos = charHit.charPos;
+			}
+		}
+		this.pos.set(stroke.id, entry);
+		doc.addStrokes([stroke]);
+	}
+
+	/** Sample stroke points to determine whether the stroke genuinely sits over text vs. merely grazing a longer adjacent line. */
+	private overTextSummary(
+		points: readonly Point[],
+		midFrom: number,
+		midTo: number,
+		originX: number,
+		sx: number,
+		sy: number,
+		tolX: number,
+	): { onMidLine: number; fraction: number } {
+		const samples: [number, number][] = [];
+		for (let i = 0; i < points.length && samples.length < 32; i++) {
+			const [ax, ay] = points[i];
+			samples.push([ax, ay]);
+			if (i + 1 < points.length) {
+				const [bx, by] = points[i + 1];
+				const steps = Math.min(8, Math.floor(Math.hypot(bx - ax, by - ay) / 6));
+				for (let k = 1; k < steps && samples.length < 32; k++) {
+					const t = k / steps;
+					samples.push([ax + (bx - ax) * t, ay + (by - ay) * t]);
+				}
+			}
+		}
+		let totalHits = 0;
+		let onMidLine = 0;
+		for (const [x, y] of samples) {
+			const pos = this.textHitAt(x, y, originX, sx, sy, tolX, TEXT_TOL_Y);
+			if (pos === null) continue;
+			totalHits++;
+			if (pos >= midFrom && pos <= midTo) onMidLine++;
+		}
+		return { onMidLine, fraction: samples.length ? totalHits / samples.length : 0 };
+	}
+
+	/** Document offset under layer coordinate (x, y), or null when the point sits in a margin or blank line. */
+	private textHitAt(
+		x: number,
+		y: number,
+		originX: number,
+		sx: number,
+		sy: number,
+		tolX = MARGIN_TOL,
+		tolY = MARGIN_TOL,
+	): number | null {
+		if (x < -tolX || (this.geo.width > 0 && x > this.geo.width + tolX)) return null;
+		const view = this.view;
+		const text = view.state.doc;
+		const screenX = originX + x * sx;
+		const screenY = view.documentTop + y * sy;
+		const raw = view.posAtCoords({ x: screenX, y: screenY }, false);
+		const pos = Math.min(Math.max(0, raw), text.length);
+		const line = text.lineAt(pos);
+		if (line.length === 0) return null;
+		const rect =
+			(pos < line.to ? view.coordsForChar(pos) : null) ??
+			(pos > line.from ? view.coordsForChar(pos - 1) : null) ??
+			view.coordsAtPos(pos, 1);
+		if (!rect) return null;
+		const tx = tolX * sx;
+		const ty = tolY * sy;
+		if (screenX < rect.left - tx || screenX > rect.right + tx) return null;
+		if (screenY < rect.top - ty || screenY > rect.bottom + ty) return null;
+		return pos;
+	}
+
+	/** Text span covered by a highlighter stroke, sorted in document order, or null if off-text. */
+	private highlighterTextRange(
+		points: readonly Point[],
+		originX: number,
+		sx: number,
+		sy: number,
+		tolX: number,
+	): { startLineFrom: number; from: number; to: number; text: TextRange } | null {
+		const samples: [number, number][] = [];
+		for (let i = 0; i < points.length && samples.length < HL_MAX_SAMPLES; i++) {
+			const [ax, ay] = points[i];
+			samples.push([ax, ay]);
+			if (i + 1 < points.length) {
+				const [bx, by] = points[i + 1];
+				const steps = Math.min(16, Math.floor(Math.hypot(bx - ax, by - ay) / HL_SAMPLE_STEP));
+				for (let k = 1; k < steps && samples.length < HL_MAX_SAMPLES; k++) {
+					const t = k / steps;
+					samples.push([ax + (bx - ax) * t, ay + (by - ay) * t]);
+				}
+			}
+		}
+		let minPos = Infinity;
+		let maxPos = -Infinity;
+		for (const [x, y] of samples) {
+			const pos = this.textHitAt(x, y, originX, sx, sy, tolX, MARGIN_TOL);
+			if (pos === null) continue;
+			if (pos < minPos) minPos = pos;
+			if (pos > maxPos) maxPos = pos;
+		}
+		if (!Number.isFinite(minPos) || maxPos <= minPos) return null;
+		const text = this.view.state.doc;
+		const sl = text.lineAt(minPos);
+		const el = text.lineAt(maxPos);
+		return {
+			startLineFrom: sl.from,
+			from: minPos,
+			to: maxPos,
+			text: { ch: minPos - sl.from, endLine: el.number - 1, endCh: maxPos - el.from },
+		};
+	}
+
+	/**
+	 * Find an existing same-round pen stroke that this stroke belongs to (diacritic/dot, arrowhead,
+	 * crossing crossbar, or margin-note continuation) so an inserted reply or device change cannot tear them apart.
+	 */
+	private findRelatedStroke(
+		doc: InkDoc,
+		points: readonly Point[],
+		box: { x: number; y: number; w: number; h: number },
+		isMargin: boolean,
+		round: number,
+		scale: [number, number],
+		cur: Metrics,
+	): { stroke: Stroke; pos: StrokePos } | null {
+		const [kx, ky] = scale;
+		const uX = cur.charWidth / 8;
+		const uY = cur.lineHeight / 24;
+		const uAvg = (uX + uY) / 2;
+		const isSmall = Math.max(box.w, box.h) <= SMALL_MARK_PX * uAvg;
+		const smallJoin = SMALL_JOIN_PX * uAvg;
+		const touchJoin = TOUCH_JOIN_PX * uAvg;
+		const marginJoinX = MARGIN_JOIN_X * uX;
+		const marginLineY = MARGIN_LINE_Y * uY;
+
+		for (let i = doc.ink.strokes.length - 1; i >= 0; i--) {
+			const s = doc.ink.strokes[i];
+			if (s.tool !== "pen" || s.space || s.round !== round) continue;
+			const o = this.origins.get(s.id);
+			const pos = this.pos.get(s.id);
+			if (!o || !pos) continue;
+			const raw = bbox(s.points);
+			const cx0 = raw.x * kx + o[0];
+			const cy0 = raw.y * ky + o[1];
+			const cw = raw.w * kx;
+			const ch = raw.h * ky;
+			const dx = Math.max(0, Math.max(box.x - (cx0 + cw), cx0 - (box.x + box.w)));
+			const dy = Math.max(0, Math.max(box.y - (cy0 + ch), cy0 - (box.y + box.h)));
+			if (isSmall && dx <= smallJoin && dy <= smallJoin && strokesTouch(points, 0, 0, s.points, o[0], o[1], smallJoin, kx, ky)) {
+				return { stroke: s, pos };
+			}
+			if (dx <= touchJoin && dy <= touchJoin && strokesTouch(points, 0, 0, s.points, o[0], o[1], touchJoin, kx, ky)) {
+				return { stroke: s, pos };
+			}
+			if (isMargin && !s.char && dx <= marginJoinX && dy <= marginLineY) {
+				return { stroke: s, pos };
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * The char at the stroke's left edge on the row it was drawn over, as a char anchor that leaves
+	 * the stroke where it is now. Returns null for margin strokes and blank lines.
+	 */
+	private charUnder(
+		from: number,
+		to: number,
+		box: { x: number; y: number; w: number; h: number },
+		y: number,
+		line: number,
+		lineTop: number,
+		originX: number,
+		sx: number,
+		sy: number,
+		tolX: number,
+		kx: number,
+		ky: number,
+	): { char: CharAnchor; charPos: number } | null {
+		if (from === to) return null;
+		if (box.x + box.w <= 0 || (this.geo.width > 0 && box.x >= this.geo.width)) return null;
+		if (box.x < -tolX && box.x + box.w / 2 < 0) return null;
+		const hit = this.textHitAt(Math.max(0, box.x), y, originX, sx, sy, tolX, TEXT_TOL_Y);
+		if (hit === null) return null;
 		const pos = Math.min(Math.max(hit, from), to);
-		const c = view.coordsAtPos(pos, 1);
+		const c = this.view.coordsAtPos(pos, 1);
 		if (!c) return null;
-		return charAnchorAt(line, pos - from, (c.left - originX) / sx, (c.top - view.documentTop) / sy, lineTop);
+		return {
+			char: charAnchorAt(line, pos - from, (c.left - originX) / sx, (c.top - this.view.documentTop) / sy, lineTop, kx, ky),
+			charPos: pos,
+		};
 	}
 
 	// -- spaces -------------------------------------------------------------------------------
@@ -833,8 +1296,9 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		if (!sp) return;
 		e.preventDefault();
 		e.stopPropagation();
-		(e.target as Element).setPointerCapture?.(e.pointerId);
-		this.resize = { id, pointerId: e.pointerId, startY: e.clientY, startH: sp.height, h: sp.height };
+		const ky = this.scale[1];
+		const visualH = Math.round(sp.height * ky);
+		this.resize = { id, pointerId: e.pointerId, startY: e.clientY, startH: visualH, h: sp.height };
 		this.view.scrollDOM.setPointerCapture(e.pointerId);
 	}
 
@@ -842,18 +1306,31 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const r = this.resize;
 		const doc = this.doc;
 		if (!r || !doc) return;
-		const inkBottom = Math.max(0, ...doc.ink.strokes.filter((s) => s.space === r.id).flatMap((s) => s.points.map((p) => p[1] + s.size / 2)));
+		const ky = this.scale[1];
+		let inkBottom = 0;
+		for (const s of doc.ink.strokes) {
+			if (s.space !== r.id) continue;
+			const half = s.size / 2;
+			for (const p of s.points) {
+				const b = p[1] + half;
+				if (b > inkBottom) inkBottom = b;
+			}
+		}
 		const min = Math.max(SPACE_MIN_HEIGHT, Math.ceil(inkBottom + 8));
-		r.h = Math.round(Math.min(SPACE_MAX_HEIGHT, Math.max(min, r.startH + (e.clientY - r.startY) / (this.view.scaleY || 1))));
+		const nextVisual = r.startH + (e.clientY - r.startY) / (this.view.scaleY || 1);
+		r.h = Math.round(Math.min(SPACE_MAX_HEIGHT, Math.max(min, nextVisual / ky)));
 		const field = this.view.state.field(spacesField, false);
 		if (!field) return;
-		this.view.dispatch({ effects: setSpaces.of(field.spaces.map((s) => (s.id === r.id ? { ...s, height: r.h } : s))) });
+		const displayH = Math.round(r.h * ky);
+		this.view.dispatch({ effects: setSpaces.of(field.spaces.map((s) => (s.id === r.id ? { ...s, height: displayH } : s))) });
 	}
 
 	private endResize(): void {
 		const r = this.resize;
 		this.resize = null;
-		if (r) this.doc?.resizeSpace(r.id, r.h);
+		if (!r) return;
+		if (this.view.scrollDOM.hasPointerCapture(r.pointerId)) this.view.scrollDOM.releasePointerCapture(r.pointerId);
+		this.doc?.resizeSpace(r.id, r.h);
 	}
 }
 

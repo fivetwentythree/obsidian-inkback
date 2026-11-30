@@ -1,17 +1,19 @@
 /**
  * Sidecar store: one InkDoc per note, loaded on first use and shared by every view of the note.
  *
- * Writes go through `Vault.process`, so the read-merge-write is atomic: if the file on disk is not
- * the text this plugin last read or wrote (inkback re-anchored it, or another device synced), the
- * disk version is merged in first (see merge.ts) and nothing drawn here is lost. Changes that
- * arrive while the note is open are merged the same way on the vault's modify event.
+ * Every async operation on a doc (`load`, `flush`, `send`, `onChange`, `onDelete`, `onRename`)
+ * runs through a per-doc queue so concurrent saves and incoming sync events never interleave or
+ * clobber `ink`, `base` or `lastText`. Writes go through `Vault.process` so the read-merge-write
+ * is atomic against external changes on disk.
  */
 import { App, Notice, TAbstractFile, TFile, normalizePath } from "obsidian";
 import { mergeInk } from "./merge";
 import { InkFile, ReviewMeta, Space, Stroke, emptyInk, noteForSidecar, parseInk, serializeInk, sidecarPath } from "./model";
+import { drawRound, hasCurrentRoundInk, type ReviewState } from "./review";
 
 /** load: first read. local: drawn here. remote: merged from disk. view: only the display changed (round, settings). */
 export type ChangeReason = "load" | "local" | "remote" | "view";
+export type SendResult = "sent" | "empty" | "no-new-ink";
 
 /** A view that owns line positions for a doc: it rewrites anchors from them before a save. */
 export interface AnchorOwner {
@@ -167,6 +169,7 @@ export class InkDoc {
 export class InkStore {
 	private readonly docs = new Map<string, InkDoc>();
 	private readonly timers = new Map<InkDoc, number>();
+	private readonly queues = new Map<InkDoc, Promise<void>>();
 
 	constructor(
 		private readonly app: App,
@@ -183,7 +186,7 @@ export class InkStore {
 		if (!doc) {
 			doc = new InkDoc(this, notePath);
 			this.docs.set(notePath, doc);
-			void this.load(doc);
+			void this.load(doc).catch(() => undefined);
 		}
 		return doc;
 	}
@@ -196,76 +199,162 @@ export class InkStore {
 		return [...this.docs.values()];
 	}
 
+	private enqueue<T>(doc: InkDoc, fn: () => Promise<T>): Promise<T> {
+		const prev = this.queues.get(doc) ?? Promise.resolve();
+		const next = prev.then(fn, fn);
+		this.queues.set(
+			doc,
+			next.then(
+				() => undefined,
+				() => undefined,
+			),
+		);
+		return next;
+	}
+
 	load(doc: InkDoc): Promise<void> {
-		doc.loading ??= (async () => {
-			const file = this.app.vault.getFileByPath(doc.sidecar);
-			const text = file ? await this.app.vault.read(file) : null;
-			const ink = parseInk(text);
-			if (!ink.malformed) {
+		if (doc.loaded) return Promise.resolve();
+		if (doc.loading) return doc.loading;
+		const p = this.enqueue(doc, () => this.loadLocked(doc)).finally(() => {
+			if (!doc.loaded && doc.loading === p) doc.loading = null;
+		});
+		doc.loading = p;
+		return p;
+	}
+
+	private async loadLocked(doc: InkDoc): Promise<void> {
+		if (doc.loaded) return;
+		const file = this.app.vault.getFileByPath(doc.sidecar);
+		const text = file ? await this.app.vault.read(file) : null;
+		const ink = parseInk(text);
+		let needsSave = false;
+		if (!ink.malformed) {
+			if (isEmpty(doc.ink)) {
 				doc.ink = ink;
-				doc.base = parseInk(text);
+			} else {
+				const m = mergeInk(emptyInk(), doc.ink, ink);
+				doc.ink = m.ink;
+				needsSave = m.dirty;
 			}
-			// A damaged file is never "what we last saw", so the first save backs it up before writing.
-			doc.lastText = ink.malformed ? null : text;
-			doc.loaded = true;
-			doc.emit("load");
-		})();
-		return doc.loading;
+			doc.base = parseInk(text);
+		}
+		// A damaged file is never "what we last saw", so the first save backs it up before writing.
+		doc.lastText = ink.malformed ? null : text;
+		doc.loaded = true;
+		doc.emit("load");
+		if (needsSave) this.scheduleSave(doc);
 	}
 
 	scheduleSave(doc: InkDoc): void {
 		const t = this.timers.get(doc);
 		if (t !== undefined) window.clearTimeout(t);
-		this.timers.set(doc, window.setTimeout(() => void this.flush(doc), this.delay()));
+		this.timers.set(doc, window.setTimeout(() => void this.flush(doc).catch(() => undefined), this.delay()));
 	}
 
 	isPending(doc: InkDoc): boolean {
 		return this.timers.has(doc);
 	}
 
-	async flush(doc: InkDoc): Promise<void> {
+	flush(doc: InkDoc): Promise<void> {
+		return this.enqueue(doc, () => this.flushLocked(doc));
+	}
+
+	/** Flush unsaved note edits first, then stamp the round and write the sidecar atomically. */
+	send(doc: InkDoc, review: ReviewState, saveNote?: () => Promise<void>): Promise<SendResult> {
+		return this.enqueue(doc, async () => {
+			if (!doc.loaded) await this.loadLocked(doc);
+			if (doc.ink.strokes.length === 0) {
+				if (this.isPending(doc)) await this.flushLocked(doc);
+				return "empty";
+			}
+			if (!hasCurrentRoundInk(doc.ink.strokes, review)) {
+				if (this.isPending(doc)) await this.flushLocked(doc);
+				return "no-new-ink";
+			}
+			if (saveNote) await saveNote();
+			doc.setReview({ round: drawRound(review), submittedAt: new Date().toISOString() });
+			await this.flushLocked(doc);
+			return "sent";
+		});
+	}
+
+	private clearTimer(doc: InkDoc): void {
 		const t = this.timers.get(doc);
 		if (t !== undefined) window.clearTimeout(t);
 		this.timers.delete(doc);
-		if (!doc.loaded) await this.load(doc);
+	}
+
+	private refreshFromOwner(doc: InkDoc): void {
 		doc.owner?.refreshAnchors(doc);
 		const w = doc.owner?.contentWidth() ?? 0;
-		if (w > 0) doc.ink.contentWidth = w;
+		if (w > 0 && (!doc.ink.metrics || doc.ink.contentWidth === 0 || doc.ink.strokes.length === 0)) {
+			doc.ink.contentWidth = w;
+		}
+	}
+
+	private async flushLocked(doc: InkDoc): Promise<void> {
+		this.clearTimer(doc);
+		if (!doc.loaded) await this.loadLocked(doc);
+		this.refreshFromOwner(doc);
 		const path = doc.sidecar;
 		const file = this.app.vault.getFileByPath(path);
 		if (!file) {
 			if (isEmpty(doc.ink)) return;
 			await this.ensureFolder(path);
-			const text = serializeInk(doc.ink);
-			doc.lastText = text;
-			doc.base = parseInk(text);
-			await this.app.vault.create(path, text);
-			doc.lastSavedAt = Date.now();
-			return;
+			// Re-check in case another writer created the file while ensuring folders.
+			const created = this.app.vault.getFileByPath(path);
+			if (!created) {
+				this.refreshFromOwner(doc);
+				const text = serializeInk(doc.ink);
+				await this.app.vault.create(path, text);
+				doc.lastText = text;
+				doc.base = parseInk(text);
+				doc.lastSavedAt = Date.now();
+				return;
+			}
+			return this.processExisting(doc, created, path);
 		}
+		return this.processExisting(doc, file, path);
+	}
+
+	private async processExisting(doc: InkDoc, file: TFile, path: string): Promise<void> {
 		let backup: string | null = null;
 		let merged = false;
+		let mergedInk: InkFile | null = null;
+		let nextText = "";
+		let baseBefore = doc.base;
+		let verAtWrite = 0;
+
 		await this.app.vault.process(file, (cur) => {
+			this.refreshFromOwner(doc);
+			let working = doc.ink;
+			baseBefore = doc.base;
 			if (cur !== doc.lastText && cur.trim() !== "") {
 				const remote = parseInk(cur);
 				if (remote.malformed) backup = cur;
 				else {
-					doc.ink = mergeInk(doc.base, doc.ink, remote).ink;
+					working = mergeInk(doc.base, doc.ink, remote).ink;
 					merged = true;
+					mergedInk = working;
 				}
 			}
-			const text = serializeInk(doc.ink);
-			doc.lastText = text;
-			doc.base = parseInk(text);
-			return text;
+			verAtWrite = doc.version;
+			nextText = serializeInk(working);
+			return nextText;
 		});
+
+		doc.lastText = nextText;
+		doc.base = parseInk(nextText);
+		if (merged && mergedInk) {
+			doc.ink = doc.version === verAtWrite ? mergedInk : mergeInk(baseBefore, doc.ink, mergedInk).ink;
+		}
 		doc.lastSavedAt = Date.now();
 		if (backup !== null) await this.writeBackup(path, backup);
 		if (merged) doc.emit("remote");
 	}
 
 	async flushAll(): Promise<void> {
-		await Promise.all([...this.timers.keys()].map((d) => this.flush(d)));
+		await Promise.all([...this.timers.keys()].map((d) => this.flush(d).catch(() => undefined)));
 	}
 
 	/** A vault file was created or modified: reload the doc it is the sidecar of. */
@@ -273,32 +362,41 @@ export class InkStore {
 		if (!(file instanceof TFile) || file.extension !== "json") return;
 		const note = noteForSidecar(file.path, this.folder());
 		const doc = note === null ? undefined : this.docs.get(note);
-		if (!doc || !doc.loaded) return;
-		const text = await this.app.vault.read(file);
-		// An empty sidecar is a write still in flight (Sync creates the file, then fills it): wait for it.
-		if (text === doc.lastText || text.trim() === "") return;
-		const remote = parseInk(text);
-		if (remote.malformed) return;
-		doc.owner?.refreshAnchors(doc);
-		const m = mergeInk(doc.base, doc.ink, remote);
-		doc.ink = m.ink;
-		doc.base = remote;
-		doc.lastText = text;
-		doc.emit("remote");
-		if (m.dirty) this.scheduleSave(doc);
+		if (!doc) return;
+		await this.enqueue(doc, async () => {
+			if (!doc.loaded) await this.loadLocked(doc);
+			const live = this.app.vault.getFileByPath(file.path);
+			if (!live) return;
+			const text = await this.app.vault.read(live);
+			// An empty sidecar is a write still in flight (Sync creates the file, then fills it): wait for it.
+			if (text === doc.lastText || text.trim() === "") return;
+			const remote = parseInk(text);
+			if (remote.malformed) return;
+			doc.owner?.refreshAnchors(doc);
+			const m = mergeInk(doc.base, doc.ink, remote);
+			doc.ink = m.ink;
+			doc.base = remote;
+			doc.lastText = text;
+			doc.emit("remote");
+			if (m.dirty) this.scheduleSave(doc);
+		});
 	}
 
 	/** The sidecar went away (inkback archives it on approval): keep only ink drawn since. */
-	onDelete(file: TAbstractFile): void {
+	async onDelete(file: TAbstractFile): Promise<void> {
 		const note = noteForSidecar(file.path, this.folder());
 		const doc = note === null ? undefined : this.docs.get(note);
-		if (!doc || !doc.loaded) return;
-		const m = mergeInk(doc.base, doc.ink, emptyInk());
-		doc.ink = m.ink;
-		doc.base = emptyInk();
-		doc.lastText = null;
-		doc.emit("remote");
-		if (m.dirty) this.scheduleSave(doc);
+		if (!doc) return;
+		await this.enqueue(doc, async () => {
+			if (!doc.loaded) return;
+			if (this.app.vault.getFileByPath(doc.sidecar)) return;
+			const m = mergeInk(doc.base, doc.ink, emptyInk());
+			doc.ink = m.ink;
+			doc.base = emptyInk();
+			doc.lastText = null;
+			doc.emit("remote");
+			if (m.dirty) this.scheduleSave(doc);
+		});
 	}
 
 	/** A note was renamed: its sidecar follows it. */
@@ -306,13 +404,21 @@ export class InkStore {
 		if (!(file instanceof TFile) || file.extension !== "md") return;
 		const doc = this.docs.get(oldPath);
 		if (doc) {
-			await this.flush(doc);
-			this.docs.delete(oldPath);
-			doc.notePath = file.path;
-			this.docs.set(file.path, doc);
+			await this.enqueue(doc, async () => {
+				await this.flushLocked(doc);
+				this.docs.delete(oldPath);
+				doc.notePath = file.path;
+				this.docs.set(file.path, doc);
+				await this.renameSidecar(oldPath, file.path);
+			});
+			return;
 		}
+		await this.renameSidecar(oldPath, file.path);
+	}
+
+	private async renameSidecar(oldPath: string, newPath: string): Promise<void> {
 		const from = this.app.vault.getFileByPath(this.sidecarFor(oldPath));
-		const to = this.sidecarFor(file.path);
+		const to = this.sidecarFor(newPath);
 		if (!from || this.app.vault.getAbstractFileByPath(to)) return;
 		await this.ensureFolder(to);
 		await this.app.vault.rename(from, to);

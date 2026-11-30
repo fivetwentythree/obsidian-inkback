@@ -37,6 +37,11 @@ export function isEarlierRound(strokeRound: number | undefined, state: ReviewSta
 	return strokeRound !== undefined && strokeRound < drawRound(state);
 }
 
+/** Whether the note has at least one stroke belonging to the current (unsent) review round. */
+export function hasCurrentRoundInk(strokes: readonly { round?: number }[], state: ReviewState): boolean {
+	return strokes.some((s) => !isEarlierRound(s.round, state));
+}
+
 /** [heading line, end line exclusive] of the last "## Review status" section, or null. */
 export function footerRange(lines: readonly string[]): [number, number] | null {
 	let idx: number | null = null;
