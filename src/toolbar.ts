@@ -159,12 +159,14 @@ export class Toolbar {
 		}
 		pop.setCssProps({ "--inkback-pop-left": `${this.colorBtn.offsetLeft - this.el.scrollLeft}px` });
 		this.popover = pop;
+		this.el.addClass("inkback-has-popover");
 		activeDocument.addEventListener("pointerdown", this.onOutside, true);
 	}
 
 	private closePopover(): void {
 		this.popover?.remove();
 		this.popover = null;
+		this.el.removeClass("inkback-has-popover");
 		activeDocument.removeEventListener("pointerdown", this.onOutside, true);
 	}
 

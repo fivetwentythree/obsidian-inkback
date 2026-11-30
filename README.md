@@ -96,7 +96,7 @@ npm run check          # tsc, eslint with eslint-plugin-obsidianmd, unit tests, 
 INKBACK_SRC=../inkback/src npm test   # also runs inkback's Python parser on a sidecar this plugin wrote
 ```
 
-`scripts/install-local.sh <vault>` copies the build into a vault and enables it; `scripts/release.sh <version>` tags a release and attaches the three files BRAT and Obsidian read.
+`scripts/install-local.sh <vault>` copies the build into a vault and enables it; `scripts/release.sh <version>` pushes a version tag; the release workflow then builds, attests and publishes the three files BRAT and Obsidian read. Verify a download with `gh attestation verify main.js --repo abhaymettu/obsidian-inkback`.
 
 ## License
 

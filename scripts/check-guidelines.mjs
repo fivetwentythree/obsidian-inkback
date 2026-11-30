@@ -36,6 +36,12 @@ for (const [f, t] of src) {
 const css = read("styles.css");
 check(!/backdrop-filter/.test(css), "styles.css: backdrop-filter ghosts on transparent macOS windows");
 check(!/!important/.test(css), "styles.css: !important");
+// The community store review flags these two: ":has(" invalidates selectors broadly, and
+// "builtin-modules" has a built-in replacement (node:module builtinModules).
+check(!/:has\(/.test(css), "styles.css: :has( is flagged by the store review, toggle a class instead");
+const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+check(!("builtin-modules" in deps), "package.json: builtin-modules, use builtinModules from node:module");
+check(!/["\/]builtin-modules["\/]/.test(read("package-lock.json")), "package-lock.json: builtin-modules still locked");
 if (existsSync("main.js")) {
 	const js = read("main.js");
 	check(!/require\(["'](fs|path|child_process)["']\)/.test(js), "main.js: Node module required in the bundle");
@@ -45,7 +51,7 @@ if (existsSync("main.js")) {
 // notes or receipts, now or in the history that gets pushed.
 const git = (...a) => execFileSync("git", a, { encoding: "utf8" });
 const ROOT = new Set([".gitignore", "AGENTS.md", "LICENSE", "README.md", "esbuild.config.mjs", "eslint.config.mjs", "manifest.json", "package-lock.json", "package.json", "styles.css", "tsconfig.json", "version-bump.mjs", "versions.json", "vitest.config.ts"]);
-const allowed = (f) => ROOT.has(f) || /^(src|tests|docs|scripts)\//.test(f);
+const allowed = (f) => ROOT.has(f) || /^(src|tests|docs|scripts|\.github\/workflows)\//.test(f);
 if (existsSync(".git")) {
 	for (const f of git("ls-files").split("\n").filter(Boolean)) check(allowed(f), `${f}: not a plugin file, keep it out of git`);
 	for (const f of new Set(git("log", "HEAD", "--name-only", "--format=").split("\n").filter(Boolean))) {

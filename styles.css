@@ -309,7 +309,7 @@ body.inkback-drawing .markdown-source-view .cm-scroller {
 	animation: inkback-pop 140ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-.inkback-toolbar:has(.inkback-popover) {
+.inkback-toolbar.inkback-has-popover {
 	overflow: visible;
 }
 
