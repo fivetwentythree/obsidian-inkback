@@ -113,6 +113,7 @@ class InkSection extends MarkdownRenderChild {
 		const L0 = info.lineStart;
 		const L1 = info.lineEnd;
 		const review = this.host.reviewFor(this.doc.notePath);
+		const draftRound = this.host.draftRoundFor ? this.host.draftRoundFor(this.doc.notePath) : undefined;
 		const mode = this.host.settings.earlierRounds;
 		const cs = getComputedStyle(el);
 		const fontSize = parseFloat(cs.fontSize) || 16;
@@ -134,7 +135,7 @@ class InkSection extends MarkdownRenderChild {
 			}
 			const tf = kx === 1 && ky === 1 ? `translate(${ox} ${oy})` : `translate(${ox} ${oy}) scale(${kx} ${ky})`;
 			p.setAttribute("transform", tf);
-			if (isEarlierRound(s.round, review)) p.classList.add("inkback-earlier");
+			if (isEarlierRound(s.round, review, draftRound)) p.classList.add("inkback-earlier");
 			if (s.tool === "highlighter") p.classList.add("inkback-hl-stroke");
 			parent.appendChild(p);
 		};

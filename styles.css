@@ -287,6 +287,64 @@ body.inkback-drawing .markdown-source-view .cm-scroller {
 	color: var(--text-normal);
 }
 
+.inkback-status {
+	font-weight: var(--font-medium);
+}
+
+.inkback-status.is-hidden {
+	display: none;
+}
+
+.inkback-status-dot {
+	display: inline-block;
+	flex: none;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background-color: var(--text-muted);
+}
+
+.inkback-status[data-status="saved_on_ipad"] .inkback-status-dot {
+	background-color: #56B4E9;
+}
+
+.inkback-status[data-status="waiting_to_send"] .inkback-status-dot {
+	background-color: #E69F00;
+}
+
+.inkback-status[data-status="received_by_agent"] .inkback-status-dot,
+.inkback-status[data-status="working"] .inkback-status-dot {
+	background-color: #0072B2;
+}
+
+.inkback-status[data-status="reply_ready"] .inkback-status-dot {
+	background-color: #009E73;
+}
+
+.inkback-status[data-status="waiting_permission"] .inkback-status-dot,
+.inkback-status[data-status="failed"] .inkback-status-dot {
+	background-color: #D55E00;
+}
+
+.inkback-toolbar .inkback-status.is-actionable {
+	background-color: var(--background-modifier-hover);
+	color: var(--text-normal);
+	font-weight: var(--font-semibold);
+}
+
+.inkback-auth-hash {
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+}
+
+.inkback-auth-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: var(--size-4-2);
+	margin-top: var(--size-4-3);
+}
+
 .inkback-dot {
 	display: inline-block;
 	flex: none;

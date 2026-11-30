@@ -51,7 +51,7 @@ if (existsSync("main.js")) {
 // notes or receipts, now or in the history that gets pushed.
 const git = (...a) => execFileSync("git", a, { encoding: "utf8" });
 const ROOT = new Set([".gitignore", "AGENTS.md", "LICENSE", "README.md", "esbuild.config.mjs", "eslint.config.mjs", "manifest.json", "package-lock.json", "package.json", "styles.css", "tsconfig.json", "version-bump.mjs", "versions.json", "vitest.config.ts"]);
-const allowed = (f) => ROOT.has(f) || /^(src|tests|docs|scripts|\.github\/workflows)\//.test(f);
+const allowed = (f) => ROOT.has(f) || /^(src|tests|docs|scripts|\.github\/workflows)\//.test(f) || /^bridge\/(?:README\.md|package(?:-lock)?\.json|tsconfig\.json|(?:src|tests)\/.*\.ts)$/.test(f);
 if (existsSync(".git")) {
 	for (const f of git("ls-files").split("\n").filter(Boolean)) check(allowed(f), `${f}: not a plugin file, keep it out of git`);
 	for (const f of new Set(git("log", "HEAD", "--name-only", "--format=").split("\n").filter(Boolean))) {

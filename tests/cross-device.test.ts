@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mergeInk } from "../src/merge";
 import { emptyInk, hashLine, inkScale, parseInk, serializeInk, sidecarPath } from "../src/model";
 import { IPAD_PROFILE, MACOS_PROFILE, createEditorHarness, type DeviceProfile } from "./editor-harness";
@@ -17,6 +17,53 @@ const SCREENSHOT_NOTE = [
 ].join("\n");
 
 describe("cross-device ink fidelity (iPad -> macOS)", () => {
+	it.each([{ offset: 3, glyphInset: 0 }, { offset: 1, glyphInset: 2 }])("anchors an underline in the inter-row gap to the word above ($offset px below, $glyphInset px glyph inset)", async ({ offset, glyphInset }) => {
+		const note = "For the typed sentence, “ides” looks like a typo for “ideas”: **“New ideas are hard to come by.”** The added session frontmatter needs no editorial change.";
+		const author = { fontSize: 16, lineHeight: 24, charWidth: 7.97, contentWidth: 640 };
+		const vault = new AsyncFakeVault();
+		const ipad = await createEditorHarness("Underline.md", note, author, vault);
+		// Real glyph boxes can start below the row boundary used by posAtCoords.
+		const coordsForChar = ipad.view.coordsForChar.bind(ipad.view);
+		const glyphs = vi.spyOn(ipad.view, "coordsForChar").mockImplementation((pos) => {
+			const rect = coordsForChar(pos);
+			return rect ? { ...rect, top: rect.top + glyphInset } : null;
+		});
+		try {
+			const start = note.indexOf("typo");
+			const word = ipad.wordBox(0, start, start + 4);
+			ipad.drawStroke([[word.x, word.y + word.h + offset], [word.x + word.w, word.y + word.h + offset - 1]]);
+			const doc = ipad.store.get("Underline.md");
+			await ipad.store.flush(doc);
+			const stroke = doc.ink.strokes[0];
+			expect(stroke.char?.ch).toBe(start);
+			const originalPoints = JSON.stringify(stroke.points);
+			const mac = await createEditorHarness("Underline.md", note, { ...MACOS_PROFILE, contentWidth: 840 }, vault);
+			try {
+				for (const width of [840, 320, 620]) {
+					mac.setWidth(width);
+					const target = mac.wordBox(0, start, start + 4);
+					const point = mac.renderedPoint(stroke.id, 0)!;
+					expect(Math.abs(point[0] - target.x)).toBeLessThan(0.5);
+					expect(Math.abs(point[1] - (target.y + target.h + offset * MACOS_PROFILE.lineHeight / author.lineHeight))).toBeLessThan(0.5);
+				}
+				expect(JSON.stringify(mac.store.get("Underline.md").ink.strokes[0].points)).toBe(originalPoints);
+			} finally { mac.destroy(); }
+		} finally { glyphs.mockRestore(); ipad.destroy(); }
+	});
+
+	it("keeps a strike through the next wrapped row anchored to that row", async () => {
+		const note = "For the typed sentence, “ides” looks like a typo for “ideas”: **“New ideas are hard to come by.”** The added session frontmatter needs no editorial change.";
+		const h = await createEditorHarness("Strike.md", note, { fontSize: 16, lineHeight: 24, charWidth: 7.97, contentWidth: 640 });
+		try {
+			const start = note.indexOf("frontmatter");
+			const word = h.wordBox(0, start, start + 11);
+			h.drawStroke([[word.x, word.y + word.h / 2], [word.x + word.w, word.y + word.h / 2]]);
+			const doc = h.store.get("Strike.md");
+			await h.store.flush(doc);
+			expect(doc.ink.strokes[0].char?.ch).toBe(start);
+		} finally { h.destroy(); }
+	});
+
 	it("keeps 'mostly the brunt / work' (tall k vs w-o-r) rigid and clear of macOS text", async () => {
 		// Author on iPad profile (wide enough that list items don't wrap, matching screenshot)
 		const ipad = { ...IPAD_PROFILE, contentWidth: 620 };

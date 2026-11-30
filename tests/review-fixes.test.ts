@@ -87,9 +87,9 @@ describe("damaged sidecar", () => {
 });
 
 describe("sidecar format as documented", () => {
-	it("parses the README sample with nothing dropped", () => {
-		const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
-		const json = /```json\n([\s\S]*?)```/.exec(readme)?.[1] ?? "";
+	it("parses the ink format guide sample with nothing dropped", () => {
+		const guide = readFileSync(new URL("../docs/sidecar-format.md", import.meta.url), "utf8");
+		const json = /```json\n([\s\S]*?)```/.exec(guide)?.[1] ?? "";
 		const ink = parseInk(json);
 		const raw = JSON.parse(json) as { strokes: unknown[]; spaces: unknown[] };
 		expect(ink.malformed).toBeUndefined();

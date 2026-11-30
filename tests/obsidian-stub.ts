@@ -65,6 +65,16 @@ export class MarkdownView {
 	}
 }
 
+export class Modal {
+	contentEl = null as unknown as HTMLElement;
+	titleEl = null as unknown as HTMLElement;
+	constructor(public app: unknown) {}
+	open(): void {}
+	close(): void {}
+	onOpen(): void {}
+	onClose(): void {}
+}
+
 export class Plugin {
 	app: unknown;
 	loadData(): Promise<unknown> {
@@ -111,6 +121,9 @@ export class Setting {
 /** An in-memory vault with the calls the store makes. */
 export class FakeVault {
 	files = new Map<string, string>();
+	getFiles(): TFile[] {
+		return [...this.files.keys()].map((p) => new TFile(p));
+	}
 	getFileByPath(p: string): TFile | null {
 		return this.files.has(p) ? new TFile(p) : null;
 	}

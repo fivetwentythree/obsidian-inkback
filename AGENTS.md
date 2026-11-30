@@ -11,12 +11,15 @@ Notes for a coding agent working in this repository.
 | `src/merge.ts` | merging a sidecar changed on disk with the one in memory |
 | `src/input.ts` | which tool a pointer gets, palm rejection, when a touch must not scroll. Pure. |
 | `src/review.ts` | review rounds from frontmatter, the approve checkbox edit. Pure. |
+| `src/protocol.ts` | submission and reply records, delivery status, reply placement and legacy box removal. Pure. |
+| `src/session.ts` | persistent note conversations, frozen submissions, receipt tracking and reply application |
 | `src/geometry.ts` | stroke outlines (perfect-freehand) and SVG paths |
 | `src/store.ts` | one `InkDoc` per note: load, debounced save, flush, reload on `vault.on("modify")` |
 | `src/editor.ts` | the CodeMirror view plugin: SVG layer, pointer input, measure and render |
 | `src/reading.ts` | ink in reading view, one `MarkdownRenderChild` per section |
 | `src/toolbar.ts`, `styles.css` | the floating toolbar |
 | `src/main.ts` | plugin entry: settings, commands, tool routing, Send and Approve |
+| `bridge/` | companion Mac process, agent adapters, image rendering and SQLite recovery ledger. Separate Node package; never bundled into the plugin. |
 
 ## Rules that hold the design together
 
@@ -35,6 +38,8 @@ Notes for a coding agent working in this repository.
 ```sh
 npm run check                         # tsc, eslint, vitest, scripts/check-guidelines.mjs
 INKBACK_SRC=../inkback/src npm test   # adds the Python interop test
+npm --prefix bridge run build       # build the separate Mac bridge
+npm --prefix bridge run check       # bridge typecheck and tests
 ```
 
 A change to drawing or layout also needs a look in a running Obsidian, light and dark theme, desktop and mobile layout (`app.emulateMobile(true)` in the developer console).

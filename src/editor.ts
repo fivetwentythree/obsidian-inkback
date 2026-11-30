@@ -12,16 +12,20 @@
  * just before a save (`refreshAnchors`).
  */
 import { EditorView, Decoration, DecorationSet, PluginValue, ViewPlugin, ViewUpdate, WidgetType } from "@codemirror/view";
-import { EditorState, Extension, RangeSetBuilder, StateEffect, StateField, Text } from "@codemirror/state";
+import { Annotation, EditorState, Extension, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
 import { editorInfoField, setIcon, setTooltip } from "obsidian";
 import { spaceSlots } from "./blocks";
 import { bbox, hitsStroke, strokePath, strokesTouch } from "./geometry";
 import type { InkHost } from "./host";
 import { Anchor, CharAnchor, LineSource, Metrics, Point, SPACE_MAX_HEIGHT, SPACE_MIN_HEIGHT, Space, Stroke, TextRange, charAnchorAt, charOrigin, hashLine, inkScale, newId, quantizePoints, resolveAnchor } from "./model";
 import { blocksTouch } from "./input";
+import type { TextChangeOp } from "./protocol";
 import { drawRound, isEarlierRound } from "./review";
 import type { InkTool } from "./settings";
 import type { AnchorOwner, ChangeReason, InkDoc } from "./store";
+
+/** Marks a CodeMirror transaction applying a staged Inkback reply so draft strokes map via exact offsets. */
+export const inkbackReplyAnnotation = Annotation.define<boolean>();
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const ERASER_RADIUS = 10;
@@ -280,6 +284,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	private drawing: Drawing | null = null;
 	private frame = 0;
 	private resize: { id: string; pointerId: number; startY: number; startH: number; h: number } | null = null;
+	private lastUserEditAt = 0;
 
 	constructor(private readonly view: EditorView, private readonly host: InkHost) {
 		this.svg = svgEl("svg", "inkback-layer");
@@ -373,7 +378,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		}
 		if (u.docChanged) {
 			const user = u.transactions.some((t) => t.isUserEvent("input") || t.isUserEvent("delete") || t.isUserEvent("move") || t.isUserEvent("undo") || t.isUserEvent("redo"));
-			if (!user && this.doc) this.afterExternalEdit(u, this.doc);
+			const stagedReply = u.transactions.some((t) => t.annotation(inkbackReplyAnnotation) === true);
+			if (!user && !stagedReply && this.doc) this.afterExternalEdit(u, this.doc);
 			else {
 				for (const [id, entry] of this.pos) {
 					const next: StrokePos = { linePos: u.changes.mapPos(entry.linePos, 1) };
@@ -387,8 +393,12 @@ export class InkLayer implements PluginValue, AnchorOwner {
 				}
 			}
 			if (user && this.doc) {
+				this.lastUserEditAt = Date.now();
 				this.doc.claim(this);
 				this.host.store.scheduleSave(this.doc);
+			}
+			if (stagedReply && this.doc) {
+				this.doc.claim(this);
 			}
 		}
 		if (u.docChanged || u.geometryChanged || u.heightChanged || u.viewportChanged) this.scheduleRender();
@@ -682,6 +692,46 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		return this.geo.width;
 	}
 
+	/** True while the user is actively drawing, resizing a space, or just typed. */
+	isBusy(idleWindowMs = 3000): boolean {
+		return this.drawing !== null || this.resize !== null || Date.now() - this.lastUserEditAt < idleWindowMs;
+	}
+
+	/**
+	 * Apply staged reply edits in a single CodeMirror transaction, preserving the user's reading
+	 * position (scrollTop adjusted by exact height delta above the anchor line) and mapping every
+	 * live post-Send draft stroke through exact `ChangeSet` offsets.
+	 */
+	applyReplyChanges(changes: readonly TextChangeOp[]): boolean {
+		if (this.drawing !== null || this.resize !== null) return false;
+		if (changes.length === 0) return true;
+		const sd = this.view.scrollDOM;
+		const scrollBefore = sd.scrollTop;
+		const anchorBlockBefore = this.view.lineBlockAtHeight(Math.max(0, scrollBefore));
+		const anchorPosBefore = anchorBlockBefore.from;
+		const anchorTopBefore = anchorBlockBefore.top;
+		const offsetWithinAnchor = scrollBefore - anchorTopBefore;
+
+		const tr = this.view.state.update({
+			changes: changes.map((c) => ({ from: c.from, to: c.to, insert: c.insert })),
+			annotations: [inkbackReplyAnnotation.of(true), Transaction.userEvent.of("input.inkback")],
+		});
+		const mappedAnchorPos = tr.changes.mapPos(anchorPosBefore, 1);
+		this.view.dispatch(tr);
+
+		// Restore reading position relative to the exact line the user was viewing before insertion.
+		const anchorBlockAfter = this.view.lineBlockAt(Math.min(mappedAnchorPos, this.view.state.doc.length));
+		const nextScroll = Math.max(0, anchorBlockAfter.top + offsetWithinAnchor);
+		if (Math.abs(sd.scrollTop - nextScroll) > 0.5) sd.scrollTop = nextScroll;
+		this.scheduleRender();
+		return true;
+	}
+
+	private activeDraftRound(notePath: string): number {
+		const review = this.host.reviewFor(notePath);
+		return this.host.draftRoundFor ? this.host.draftRoundFor(notePath) : drawRound(review);
+	}
+
 	// -- measure and render -------------------------------------------------------------------
 
 	scheduleRender(): void {
@@ -842,6 +892,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const doc = this.doc;
 		const strokes = doc?.ink.strokes ?? [];
 		const review = this.path ? this.host.reviewFor(this.path) : { status: "" as const, round: 0 };
+		const draftRound = this.path ? this.activeDraftRound(this.path) : undefined;
 		const mode = this.host.settings.earlierRounds;
 		for (const layer of [this.svg, this.hlSvg]) {
 			layer.classList.toggle("inkback-dim", mode === "dim");
@@ -866,7 +917,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 				rec.el.setAttribute("transform", tf);
 				rec.transform = tf;
 			}
-			rec.el.classList.toggle("inkback-earlier", isEarlierRound(s.round, review));
+			rec.el.classList.toggle("inkback-earlier", isEarlierRound(s.round, review, draftRound));
 			rec.el.classList.toggle("inkback-erasing", this.drawing?.erased.has(s.id) ?? false);
 		}
 		for (const [id, rec] of this.els) {
@@ -1056,7 +1107,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		if (!doc || d.points.length === 0) return;
 		const base = this.liveStroke(d);
 		const text = this.view.state.doc;
-		const round = drawRound(this.host.reviewFor(doc.notePath));
+		const round = this.activeDraftRound(doc.notePath);
 		const view = this.view;
 		const curMetrics = this.readMetrics(view);
 		if (!doc.ink.metrics && doc.ink.strokes.length === 0) {
@@ -1389,8 +1440,23 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		if (from === to) return null;
 		if (box.x + box.w <= 0 || (this.geo.width > 0 && box.x >= this.geo.width)) return null;
 		if (box.x < -tolX && box.x + box.w / 2 < 0) return null;
-		const hit = this.textHitAt(Math.max(0, box.x), y, originX, sx, sy, tolX, MARGIN_TOL) ?? fallbackPos;
+		let hit = this.textHitAt(Math.max(0, box.x), y, originX, sx, sy, tolX, MARGIN_TOL) ?? fallbackPos;
 		if (hit === null) return null;
+		const metrics = this.readMetrics(this.view);
+		if (box.w >= metrics.charWidth * 2 && box.h <= metrics.lineHeight * 0.2) {
+			// An underline just below a wrapped row can hit the first pixels of the next
+			// row's glyph box. Anchor to the text above the mark, not that next row.
+			const rect = this.view.coordsForChar(hit) ?? this.view.coordsAtPos(hit, 1);
+			const screenY = this.view.documentTop + y * sy;
+			if (rect && screenY >= rect.top - TEXT_TOL_Y * sy && screenY - rect.top <= metrics.lineHeight * sy * 0.2) {
+				const above = this.textHitAt(Math.max(0, box.x), y - metrics.lineHeight / 2, originX, sx, sy, tolX, TEXT_TOL_Y);
+				const aboveRect = above !== null ? this.view.coordsForChar(above) : null;
+				if (above !== null && above >= from && above <= to && aboveRect &&
+					aboveRect.top < rect.top - metrics.lineHeight * sy / 2 && aboveRect.bottom <= screenY + TEXT_TOL_Y * sy) {
+					hit = above;
+				}
+			}
+		}
 		const pos = Math.min(Math.max(hit, from), to);
 		const c = this.view.coordsAtPos(pos, 1);
 		if (!c) return null;

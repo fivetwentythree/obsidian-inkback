@@ -3,6 +3,7 @@
  * on transparent macOS windows. Every state is shown by shape and text as well as colour.
  */
 import { MarkdownView, setIcon, setTooltip } from "obsidian";
+import type { DeliveryView } from "./protocol";
 import { HIGHLIGHTER_COLORS, PEN_COLORS, type ActiveTool, type EarlierRounds } from "./settings";
 
 export interface ToolbarHost {
@@ -17,6 +18,8 @@ export interface ToolbarHost {
 	redo(view: MarkdownView): void;
 	send(view: MarkdownView): Promise<boolean>;
 	approve(view: MarkdownView): Promise<boolean>;
+	deliveryFor?(view: MarkdownView): DeliveryView;
+	onStatusClick?(view: MarkdownView): Promise<void>;
 }
 
 const TOOLS: { id: ActiveTool; icon: string; label: string }[] = [
@@ -48,6 +51,7 @@ export class Toolbar {
 	private readonly toolBtns = new Map<ActiveTool, HTMLButtonElement>();
 	private readonly colorBtn: HTMLButtonElement;
 	private readonly roundsBtn: HTMLButtonElement;
+	private readonly statusBtn: HTMLButtonElement;
 	private readonly sendBtn: HTMLButtonElement;
 	private readonly approveBtn: HTMLButtonElement;
 	private popover: HTMLElement | null = null;
@@ -82,11 +86,17 @@ export class Toolbar {
 		});
 
 		const review = this.el.createDiv({ cls: "inkback-group" });
-		this.sendBtn = button(review, "send", "Write ink now for the agent", "Send");
+		this.statusBtn = review.createEl("button", { cls: "inkback-btn inkback-status", attr: { type: "button", "aria-label": "Round status" } });
+		this.statusBtn.createSpan({ cls: "inkback-status-dot" });
+		this.statusBtn.createSpan({ cls: "inkback-label", text: "Ready" });
+		this.statusBtn.addEventListener("click", () => {
+			if (this.host.onStatusClick) void this.host.onStatusClick(this.view);
+		});
+		this.sendBtn = button(review, "send", "Submit this round to the agent", "Send");
 		this.sendBtn.addClass("inkback-send");
-		this.sendBtn.addEventListener("click", () => void this.run(this.sendBtn, () => this.host.send(this.view), "Sent"));
-		this.approveBtn = button(review, "check", "Tick approve and go forward", "Approve");
-		this.approveBtn.addEventListener("click", () => void this.run(this.approveBtn, () => this.host.approve(this.view), "Approved"));
+		this.sendBtn.addEventListener("click", () => void this.run(this.sendBtn, () => this.host.send(this.view), "Queued"));
+		this.approveBtn = button(review, "check", "Authorize action on this note", "Authorize");
+		this.approveBtn.addEventListener("click", () => void this.run(this.approveBtn, () => this.host.approve(this.view), "Authorized"));
 
 		this.sync();
 	}
@@ -136,6 +146,20 @@ export class Toolbar {
 		if (rl) rl.textContent = ROUND_LABEL[r];
 		this.roundsBtn.setAttribute("aria-label", ROUND_TIP[r]);
 		setTooltip(this.roundsBtn, ROUND_TIP[r], { placement: "bottom" });
+
+		const dv = this.host.deliveryFor?.(this.view);
+		if (dv) {
+			const sl = this.statusBtn.querySelector(".inkback-label");
+			if (sl) sl.textContent = dv.status === "reply_ready" ? "Apply reply" : dv.label;
+			const tip = dv.detail ? `${dv.label}: ${dv.detail}` : dv.label;
+			this.statusBtn.setAttribute("aria-label", tip);
+			setTooltip(this.statusBtn, tip, { placement: "bottom" });
+			this.statusBtn.setAttribute("data-status", dv.status);
+			this.statusBtn.toggleClass("is-actionable", dv.status === "reply_ready" || (dv.status === "failed" && dv.canRetry));
+			this.statusBtn.toggleClass("is-hidden", dv.status === "idle");
+		} else {
+			this.statusBtn.addClass("is-hidden");
+		}
 	}
 
 	private openPopover(): void {

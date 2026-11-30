@@ -1,0 +1,28 @@
+{
+  "name": "inkback-bridge",
+  "version": "0.1.0",
+  "description": "Mac bridge for obsidian-inkback: durable WAL ledger, metrics-calibrated cluster rendering, and thin AgentSessionAdapter (T3 Code, Codex/Claude CLI, Mock).",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "inkback-bridge": "./dist/cli.js"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test",
+    "dev": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "perfect-freehand": "^1.2.3",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^25.0.0",
+    "fast-check": "^4.11.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.0"
+  }
+}

@@ -28,18 +28,53 @@ export function reviewState(frontmatter: Record<string, unknown> | null | undefi
 }
 
 /** The round new ink is drawn for. */
-export function drawRound(state: ReviewState): number {
-	return state.round + 1;
+export function drawRound(state: ReviewState, localDraftRound?: number): number {
+	const base = state.round + 1;
+	return localDraftRound !== undefined && Number.isInteger(localDraftRound) && localDraftRound > base ? localDraftRound : base;
 }
 
-/** Whether a stroke with this round belongs to an earlier, already answered round. */
-export function isEarlierRound(strokeRound: number | undefined, state: ReviewState): boolean {
-	return strokeRound !== undefined && strokeRound < drawRound(state);
+/** Whether a stroke with this round belongs to an earlier, already answered or submitted round. */
+export function isEarlierRound(strokeRound: number | undefined, state: ReviewState, localDraftRound?: number): boolean {
+	return strokeRound !== undefined && strokeRound < drawRound(state, localDraftRound);
 }
 
 /** Whether the note has at least one stroke belonging to the current (unsent) review round. */
-export function hasCurrentRoundInk(strokes: readonly { round?: number }[], state: ReviewState): boolean {
-	return strokes.some((s) => !isEarlierRound(s.round, state));
+export function hasCurrentRoundInk(strokes: readonly { round?: number }[], state: ReviewState, localDraftRound?: number): boolean {
+	return strokes.some((s) => !isEarlierRound(s.round, state, localDraftRound));
+}
+
+/** Read the bound Inkback session ID from frontmatter, if present. */
+export function sessionIdFromFrontmatter(frontmatter: Record<string, unknown> | null | undefined): string | null {
+	const v = frontmatter?.inkback_session;
+	return typeof v === "string" && /^[a-zA-Z0-9_-]{4,64}$/.test(v.trim()) ? v.trim() : null;
+}
+
+/** Insert or update a scalar YAML frontmatter key without shifting body text unnecessarily. */
+export function upsertFrontmatterField(text: string, key: string, value: string | number): string {
+	const normalized = text.replace(/\r\n?/g, "\n");
+	const lines = normalized.split("\n");
+	const formatted = `${key}: ${value}`;
+	if (lines.length > 0 && lines[0].trim() === "---") {
+		let end = -1;
+		for (let i = 1; i < lines.length; i++) {
+			if (/^(?:---|\.\.\.)$/.test(lines[i].trim())) {
+				end = i;
+				break;
+			}
+		}
+		if (end > 0) {
+			const re = new RegExp(`^\\s*${key}\\s*:`);
+			for (let i = 1; i < end; i++) {
+				if (re.test(lines[i])) {
+					lines[i] = formatted;
+					return lines.join("\n");
+				}
+			}
+			lines.splice(end, 0, formatted);
+			return lines.join("\n");
+		}
+	}
+	return `---\n${formatted}\n---\n${normalized}`;
 }
 
 /** [heading line, end line exclusive] of the last "## Review status" section, or null. */

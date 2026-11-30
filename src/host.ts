@@ -11,6 +11,8 @@ export interface InkHost {
 	/** Whether a pencil press should be taken from the editor at all. */
 	inkEnabled(): boolean;
 	reviewFor(notePath: string): ReviewState;
+	/** Active draft round for new strokes (strictly greater than any submitted or answered round). */
+	draftRoundFor?(notePath: string): number;
 	/** Current tool after a space was inserted. */
 	afterSpaceInserted(): void;
 }

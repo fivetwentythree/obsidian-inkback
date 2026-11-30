@@ -1,7 +1,7 @@
 {
 	"id": "inkback",
 	"name": "Inkback",
-	"version": "0.1.4",
+	"version": "0.1.6",
 	"minAppVersion": "1.8.7",
 	"description": "Draw with a pen or Apple Pencil over Markdown notes. Ink stays anchored to its lines and is saved as a JSON sidecar that review agents can read.",
 	"author": "Abhay Mettu",
