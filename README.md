@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/icon.png" alt="Inkback logo: an orange quill on a cream background." width="144" height="144">
+</p>
+
 # Inkback for Obsidian
 
 An AI agent writes you a page. Halfway down it, you find a sentence that looks a little fishy. You want to draw a ring round it and write one small word beside it: **Why?**
