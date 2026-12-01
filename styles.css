@@ -78,6 +78,11 @@ body.inkback-drawing .markdown-source-view .cm-scroller {
 
 /* Reading view */
 
+.inkback-clearance {
+	height: var(--inkback-clearance-h, 0px);
+	pointer-events: none;
+}
+
 .inkback-section {
 	position: relative;
 }

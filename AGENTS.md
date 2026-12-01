@@ -8,6 +8,7 @@ Notes for a coding agent working in this repository.
 |---|---|
 | `src/model.ts` | sidecar types, parse and serialize (v2, delta-encoded points), line hash, anchor resolution. Pure, no Obsidian imports. |
 | `src/blocks.ts` | drawing spaces as CodeMirror block widgets |
+| `src/clearance.ts` | invisible layout space for submitted handwriting; shared bounds calculation for editing and reading views |
 | `src/merge.ts` | merging a sidecar changed on disk with the one in memory |
 | `src/input.ts` | which tool a pointer gets, palm rejection, when a touch must not scroll. Pure. |
 | `src/review.ts` | review rounds from frontmatter, the approve checkbox edit. Pure. |

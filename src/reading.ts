@@ -8,6 +8,7 @@
  */
 import { MarkdownPostProcessorContext, MarkdownRenderChild } from "obsidian";
 import { spaceSlots } from "./blocks";
+import { clearanceHeight, strokeBottom } from "./clearance";
 import { strokePath } from "./geometry";
 import type { InkHost } from "./host";
 import { arrayLines, inkScale, resolveAnchor, splitLines } from "./model";
@@ -142,11 +143,12 @@ class InkSection extends MarkdownRenderChild {
 
 		const span = L1 - L0 + 1;
 		const box = el.getBoundingClientRect();
+		let textHeight = el.offsetHeight;
 		// List items carry their line (counted from the section start); other lines are spread evenly.
 		const item = (ln: number): HTMLElement | null => el.querySelector<HTMLElement>(`li[data-line="${ln - L0}"]`);
 		const rowTop = (ln: number): number => {
 			const li = item(ln);
-			return li ? li.getBoundingClientRect().top - box.top : ((ln - L0) / span) * el.offsetHeight;
+			return li ? li.getBoundingClientRect().top - box.top : ((ln - L0) / span) * textHeight;
 		};
 		// Bands first: they push later list items down, and ink is placed after they are in.
 		const slots = spaceSlots(src, ink.spaces).filter((sl) => sl.line >= L0 && sl.line <= L1);
@@ -167,6 +169,7 @@ class InkSection extends MarkdownRenderChild {
 			band.appendChild(layer);
 			this.bands.push(band);
 		}
+		textHeight = el.offsetHeight;
 
 		const inSection = ink.strokes.filter((s) => {
 			if (s.space) return false;
@@ -174,6 +177,22 @@ class InkSection extends MarkdownRenderChild {
 			return ln >= L0 && ln <= L1;
 		});
 		if (inSection.length) {
+			// Reserve normal document space before painting, so following paragraphs and
+			// list items cannot sit on top of handwriting from a submitted round.
+			const room = new Map<HTMLElement, number>();
+			if (mode !== "hide") for (const s of inSection) {
+				if (!isEarlierRound(s.round, review, draftRound)) continue;
+				const [ln] = resolveAnchor(src, s.anchor.line, s.anchor.hash);
+				const host = item(ln) ?? el;
+				const bottom = strokeBottom(s, rowTop(ln), ky);
+				const flowBottom = host === el ? textHeight : host.getBoundingClientRect().bottom - box.top;
+				room.set(host, Math.max(room.get(host) ?? 0, clearanceHeight(bottom, flowBottom, lineHeight / 2)));
+			}
+			for (const [host, height] of room) if (height > 0) {
+				const band = host.createDiv({ cls: "inkback-clearance", attr: { "aria-hidden": "true" } });
+				band.setCssProps({ "--inkback-clearance-h": `${height}px` });
+				this.bands.push(band);
+			}
 			// Highlights in a layer under the text, pens over it.
 			const under = svg("svg", "inkback-layer inkback-reading-layer inkback-under");
 			const layer = svg("svg", "inkback-layer inkback-reading-layer");

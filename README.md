@@ -28,6 +28,8 @@ The answer becomes ordinary Markdown. Equations, lists, tables, and code use Obs
 
 Your handwriting stays on the page. You can make earlier rounds faint, hide them, or show them all.
 
+Once you send a round, Inkback leaves room beneath its handwriting. Answers and other text start below that space instead of running through your marks. The space adjusts to the screen and disappears when you hide the earlier ink.
+
 ## The two halves
 
 | Part | Its job |

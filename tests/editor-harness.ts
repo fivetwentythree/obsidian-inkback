@@ -4,13 +4,14 @@
  * configurable typographic device profiles (fontSize, lineHeight, charWidth, contentWidth).
  */
 import { EditorState, Transaction, type TransactionSpec } from "@codemirror/state";
-import type { EditorView, ViewUpdate } from "@codemirror/view";
+import type { EditorView, ViewUpdate, WidgetType } from "@codemirror/view";
 import type { App } from "obsidian";
 import { InkLayer, spacesField } from "../src/editor";
+import { inkClearanceField, setInkClearances } from "../src/clearance";
 import { bbox } from "../src/geometry";
 import type { InkHost } from "../src/host";
 import type { ReviewState } from "../src/review";
-import { DEFAULT_SETTINGS, type InkTool, type InkbackSettings } from "../src/settings";
+import { DEFAULT_SETTINGS, type EarlierRounds, type InkTool, type InkbackSettings } from "../src/settings";
 import { InkStore } from "../src/store";
 import { AsyncFakeVault, TFile, editorInfoField } from "./obsidian-stub";
 
@@ -271,6 +272,8 @@ interface LineLayout {
 	to: number;
 	top: number;
 	height: number;
+	widgets: WidgetType[];
+	gap: number;
 	rows: number;
 	charsPerRow: number;
 }
@@ -293,6 +296,7 @@ export interface EditorHarness {
 	profile(): DeviceProfile;
 	setWidth(width: number): void;
 	setProfile(profile: Partial<DeviceProfile>): void;
+	setEarlierRounds(mode: EarlierRounds): void;
 	setScrollOffset(dy: number): void;
 	lineTop(line0: number): number;
 	lineEndX(line0: number): number;
@@ -339,7 +343,7 @@ export async function createEditorHarness(
 	const file = new TFile(notePath);
 	let state = EditorState.create({
 		doc: initialText,
-		extensions: [spacesField, editorInfoField.init(() => ({ file }))],
+		extensions: [spacesField, inkClearanceField, editorInfoField.init(() => ({ file }))],
 	});
 
 	const prof: DeviceProfile =
@@ -393,21 +397,31 @@ export async function createEditorHarness(
 
 	const computeLayout = (): LineLayout[] => {
 		const charsPerRow = Math.max(1, Math.floor(prof.contentWidth / prof.charWidth));
+		const widgetsByLine = new Map<number, WidgetType[]>();
+		for (const field of [state.field(spacesField), state.field(inkClearanceField)]) {
+			for (const iter = field.deco.iter(); iter.value; iter.next()) {
+				const { widget } = iter.value.spec as { widget: WidgetType };
+				const line = state.doc.lineAt(iter.from).number;
+				widgetsByLine.set(line, [...(widgetsByLine.get(line) ?? []), widget]);
+			}
+		}
 		const out: LineLayout[] = [];
 		let y = 0;
 		for (let i = 1; i <= state.doc.lines; i++) {
 			const ln = state.doc.line(i);
 			const rows = Math.max(1, Math.ceil(Math.max(1, ln.length) / charsPerRow));
 			const height = rows * prof.lineHeight;
-			out.push({ lineNum: i, from: ln.from, to: ln.to, top: y, height, rows, charsPerRow });
-			y += height;
+			const widgets = widgetsByLine.get(i) ?? [];
+			const gap = widgets.reduce((sum, widget) => sum + widget.estimatedHeight, 0);
+			out.push({ lineNum: i, from: ln.from, to: ln.to, top: y, height, gap, widgets, rows, charsPerRow });
+			y += height + gap;
 		}
 		return out;
 	};
 
 	const updateRects = (): void => {
 		const layout = computeLayout();
-		const totalH = layout.length ? layout[layout.length - 1].top + layout[layout.length - 1].height : prof.lineHeight;
+		const totalH = layout.length ? layout[layout.length - 1].top + layout[layout.length - 1].height + layout[layout.length - 1].gap : prof.lineHeight;
 		const ow = outerWidth();
 		scrollDOM.rect = { left: 0, top: 0, right: ow, bottom: totalH, width: ow, height: totalH };
 		contentDOM.clientWidth = ow;
@@ -438,6 +452,16 @@ export async function createEditorHarness(
 	};
 
 	let layer!: InkLayer;
+	const lineBlock = (lay: LineLayout) => {
+		const textBlock = { from: lay.from, to: lay.to, top: lay.top, bottom: lay.top + lay.height, height: lay.height, type: 0 };
+		let top = textBlock.bottom;
+		const widgets = lay.widgets.map((widget) => {
+			const block = { from: lay.to, to: lay.to, top, bottom: top + widget.estimatedHeight, height: widget.estimatedHeight, type: 1, widget };
+			top = block.bottom;
+			return block;
+		});
+		return { ...textBlock, bottom: top, height: top - lay.top, type: widgets.length ? [textBlock, ...widgets] : 0 };
+	};
 
 	const view = {
 		get state() {
@@ -469,7 +493,7 @@ export async function createEditorHarness(
 				changes: tr.changes,
 				transactions: [tr],
 				geometryChanged: false,
-				heightChanged: tr.docChanged,
+				heightChanged: tr.docChanged || tr.effects.some((effect) => effect.is(setInkClearances)),
 				viewportChanged: false,
 			} as unknown as ViewUpdate;
 			layer.update(u);
@@ -478,24 +502,24 @@ export async function createEditorHarness(
 			const clamped = Math.min(Math.max(0, pos), state.doc.length);
 			const ln = state.doc.lineAt(clamped).number;
 			const lay = computeLayout()[ln - 1];
-			return { from: lay.from, to: lay.to, top: lay.top, bottom: lay.top + lay.height, height: lay.height, type: 0 };
+			return lineBlock(lay);
 		},
 		lineBlockAtHeight(y: number) {
 			const layout = computeLayout();
 			for (const lay of layout) {
-				if (y < lay.top + lay.height) {
-					return { from: lay.from, to: lay.to, top: lay.top, bottom: lay.top + lay.height, height: lay.height, type: 0 };
+				if (y < lay.top + lay.height + lay.gap) {
+					return lineBlock(lay);
 				}
 			}
 			const last = layout[layout.length - 1];
-			return { from: last.from, to: last.to, top: last.top, bottom: last.top + last.height, height: last.height, type: 0 };
+			return lineBlock(last);
 		},
 		posAtCoords(coords: { x: number; y: number }) {
 			const layout = computeLayout();
 			const ly = coords.y - docTop;
 			let target = layout[layout.length - 1];
 			for (const lay of layout) {
-				if (ly < lay.top + lay.height) {
+				if (ly < lay.top + lay.height + lay.gap) {
 					target = lay;
 					break;
 				}
@@ -596,6 +620,10 @@ export async function createEditorHarness(
 		setProfile(next: Partial<DeviceProfile>) {
 			Object.assign(prof, next);
 			updateRects();
+			layer.scheduleRender();
+		},
+		setEarlierRounds(mode: EarlierRounds) {
+			settings.earlierRounds = mode;
 			layer.scheduleRender();
 		},
 		setScrollOffset(dy: number) {

@@ -14,7 +14,8 @@
 import { EditorView, Decoration, DecorationSet, PluginValue, ViewPlugin, ViewUpdate, WidgetType } from "@codemirror/view";
 import { Annotation, EditorState, Extension, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
 import { editorInfoField, setIcon, setTooltip } from "obsidian";
-import { spaceSlots } from "./blocks";
+import { blockEnds, spaceSlots } from "./blocks";
+import { clearanceHeight, inkClearanceField, setInkClearances, strokeBottom, type InkClearance } from "./clearance";
 import { bbox, hitsStroke, strokePath, strokesTouch } from "./geometry";
 import type { InkHost } from "./host";
 import { Anchor, CharAnchor, LineSource, Metrics, Point, SPACE_MAX_HEIGHT, SPACE_MIN_HEIGHT, Space, Stroke, TextRange, charAnchorAt, charOrigin, hashLine, inkScale, newId, quantizePoints, resolveAnchor } from "./model";
@@ -226,6 +227,7 @@ interface Measured {
 	origins: Map<string, [number, number]>;
 	spaceTops: Map<string, [number, number]>;
 	scale: [number, number];
+	clearances: InkClearance[];
 }
 
 interface StrokePos {
@@ -285,6 +287,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	private frame = 0;
 	private resize: { id: string; pointerId: number; startY: number; startH: number; h: number } | null = null;
 	private lastUserEditAt = 0;
+	private clearancePending = false;
+	private nextClearances: { text: Text; version: number; items: InkClearance[] } | null = null;
 
 	constructor(private readonly view: EditorView, private readonly host: InkHost) {
 		this.svg = svgEl("svg", "inkback-layer");
@@ -362,6 +366,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		for (const { el } of this.els.values()) el.remove();
 		this.els.clear();
 		this.pushSpaces([]);
+		this.nextClearances = null;
 	}
 
 	/** Re-check the file after Obsidian swaps the note shown in this editor. */
@@ -879,10 +884,75 @@ export class InkLayer implements PluginValue, AnchorOwner {
 				origins.set(s.id, [ox, oy]);
 			}
 		}
-		return { geo, origins, spaceTops, scale };
+		const clearances = this.measureClearances(view, origins, scale[1]);
+		return { geo, origins, spaceTops, scale, clearances };
+	}
+
+	private measureClearances(view: EditorView, origins: Map<string, [number, number]>, ky: number): InkClearance[] {
+		const doc = this.doc;
+		const current = view.state.field(inkClearanceField, false)?.clearances ?? [];
+		if (!doc || this.host.settings.earlierRounds === "hide") return [];
+		const review = this.path ? this.host.reviewFor(this.path) : { status: "" as const, round: 0 };
+		const draftRound = this.path ? this.activeDraftRound(this.path) : undefined;
+		const submitted = doc.ink.strokes.filter((s) => !s.space && isEarlierRound(s.round, review, draftRound));
+		if (!submitted.length) return [];
+		const text = view.state.doc;
+		const ends = blockEnds(textLines(text));
+		const oldHeights = new Map(current.map((item) => [item.pos, item.height]));
+		const bottoms = new Map<number, number>();
+		const visible = new Map<number, boolean>();
+		for (const stroke of submitted) {
+			const entry = this.pos.get(stroke.id);
+			const origin = origins.get(stroke.id);
+			if (!entry || !origin) continue;
+			const line = text.lineAt(Math.min(entry.linePos, text.length));
+			const pos = text.line(ends[line.number - 1] + 1).to;
+			if (!bottoms.has(pos)) bottoms.set(pos, -Infinity);
+			const charPos = Math.min(entry.charPos ?? entry.linePos, text.length);
+			if (!visible.has(charPos)) visible.set(charPos, view.coordsAtPos(charPos, 1) !== null);
+			// Keep already measured room for off-screen blocks until their text is rendered again.
+			if (visible.get(charPos)) bottoms.set(pos, Math.max(bottoms.get(pos)!, strokeBottom(stroke, origin[1], ky)));
+		}
+		const gap = this.readMetrics(view).lineHeight / 2;
+		return [...bottoms].sort((a, b) => a[0] - b[0]).flatMap(([pos, bottom]) => {
+			const previous = oldHeights.get(pos) ?? 0;
+			if (bottom === -Infinity) return previous ? [{ pos, height: previous }] : [];
+			const line = text.lineAt(pos);
+			const nextTop = line.number < text.lines ? view.lineBlockAt(text.line(line.number + 1).from).top : view.lineBlockAt(pos).bottom;
+			// Subtract our own widget so repeated measurements converge instead of growing the gap.
+			const height = clearanceHeight(bottom, nextTop - previous, gap);
+			return height ? [{ pos, height }] : [];
+		});
+	}
+
+	private pushClearances(items: InkClearance[]): void {
+		const same = (): boolean => {
+			const current = this.view.state.field(inkClearanceField, false)?.clearances;
+			return !current || current.length === items.length && current.every((item, i) => item.pos === items[i].pos && item.height === items[i].height);
+		};
+		if (same()) { this.nextClearances = null; return; }
+		this.nextClearances = { text: this.view.state.doc, version: this.doc?.version ?? 0, items };
+		if (this.clearancePending) return;
+		this.clearancePending = true;
+		this.later(() => {
+			this.clearancePending = false;
+			const next = this.nextClearances;
+			this.nextClearances = null;
+			if (!next || this.drawing || this.resize) return;
+			if (next.text !== this.view.state.doc || next.version !== (this.doc?.version ?? 0)) {
+				this.scheduleRender();
+				return;
+			}
+			const scroller = this.view.scrollDOM;
+			const scrollBefore = scroller.scrollTop;
+			const anchor = this.view.lineBlockAtHeight(Math.max(0, scrollBefore));
+			this.view.dispatch({ effects: setInkClearances.of(next.items) });
+			scroller.scrollTop = Math.max(0, this.view.lineBlockAt(anchor.from).top + scrollBefore - anchor.top);
+		});
 	}
 
 	private write(m: Measured): void {
+		this.pushClearances(m.clearances);
 		this.geo = m.geo;
 		this.origins = m.origins;
 		this.spaceTops = m.spaceTops;
@@ -1543,5 +1613,5 @@ let inkOverlay: ViewPlugin<InkLayer> | null = null;
 export function registerInk(host: InkHost): { extension: Extension; plugin: ViewPlugin<InkLayer> } {
 	const plugin = ViewPlugin.define((view) => new InkLayer(view, host));
 	inkOverlay = plugin;
-	return { extension: [spacesField, plugin], plugin };
+	return { extension: [spacesField, inkClearanceField, plugin], plugin };
 }
