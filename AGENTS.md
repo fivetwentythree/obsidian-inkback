@@ -18,6 +18,7 @@ Notes for a coding agent working in this repository.
 | `src/store.ts` | one `InkDoc` per note: load, debounced save, flush, reload on `vault.on("modify")` |
 | `src/editor.ts` | the CodeMirror view plugin: SVG layer, pointer input, measure and render |
 | `src/reading.ts` | ink in reading view, one `MarkdownRenderChild` per section |
+| `src/tables.ts`, `src/table-dom.ts` | table source rows, rendered cell geometry and cell-aware ink placement |
 | `src/toolbar.ts`, `styles.css` | the floating toolbar |
 | `src/main.ts` | plugin entry: settings, commands, tool routing, Send and Approve |
 | `bridge/` | companion Mac process, agent adapters, image rendering and SQLite recovery ledger. Separate Node package; never bundled into the plugin. |

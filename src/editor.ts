@@ -12,14 +12,24 @@
  * just before a save (`refreshAnchors`).
  */
 import { EditorView, Decoration, DecorationSet, PluginValue, ViewPlugin, ViewUpdate, WidgetType } from "@codemirror/view";
-import { Annotation, EditorState, Extension, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
+import { Annotation, EditorState, Extension, Prec, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
 import { editorInfoField, setIcon, setTooltip } from "obsidian";
 import { blockEnds, spaceSlots } from "./blocks";
 import { clearanceHeight, inkClearanceField, setInkClearances, strokeBottom, type InkClearance } from "./clearance";
 import { bbox, hitsStroke, strokePath, strokesTouch } from "./geometry";
 import type { InkHost } from "./host";
-import { Anchor, CharAnchor, LineSource, Metrics, Point, SPACE_MAX_HEIGHT, SPACE_MIN_HEIGHT, Space, Stroke, TextRange, charAnchorAt, charOrigin, hashLine, inkScale, newId, quantizePoints, resolveAnchor } from "./model";
-import { blocksTouch } from "./input";
+import { Anchor, CharAnchor, InkRect, LineSource, Metrics, Point, SPACE_MAX_HEIGHT, SPACE_MIN_HEIGHT, Space, Stroke, TableAnchor, TextRange, charAnchorAt, charOrigin, hashLine, inkScale, newId, quantizePoints, resolveAnchor } from "./model";
+import { cellTextRects, enclosureRange, measureTableCells, underlineRange } from "./table-dom";
+import { closestStrokePoint, placeTableStroke, sourceCells, sourceTables, tableAnchor, tableCellFor, unionRects, type TableCell, type TablePlacement } from "./tables";
+import {
+	blocksPalmTouch,
+	blocksTouch,
+	exceededTapMove,
+	isPenPalmCooldownActive,
+	shouldSuppressTouchTap,
+	startsSingleFingerScroll,
+	startsTwoFingerScroll,
+} from "./input";
 import type { TextChangeOp } from "./protocol";
 import { drawRound, isEarlierRound } from "./review";
 import type { InkTool } from "./settings";
@@ -212,6 +222,10 @@ interface Geometry {
 
 interface Drawing {
 	pointerId: number;
+	source: "pointer" | "touch";
+	pointerType: string;
+	/** ID of the same Pencil contact in TouchEvents, which may differ from the pointer ID. */
+	stylusTouchId?: number;
 	tool: InkTool;
 	points: Point[];
 	erased: Set<string>;
@@ -228,12 +242,21 @@ interface Measured {
 	spaceTops: Map<string, [number, number]>;
 	scale: [number, number];
 	clearances: InkClearance[];
+	tables: Map<string, TablePlacement>;
 }
 
 interface StrokePos {
 	linePos: number;
 	charPos?: number;
+	cellPos?: number;
 	textRange?: [number, number];
+}
+
+interface TableCapture {
+	cell: TableCell;
+	anchor: TableAnchor;
+	lineFrom: number;
+	origin: [number, number];
 }
 
 function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, cls?: string): SVGElementTagNameMap[K] {
@@ -283,14 +306,25 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	private origins = new Map<string, [number, number]>();
 	private spaceTops = new Map<string, [number, number]>();
 	private scale: [number, number] = [1, 1];
+	private tables = new Map<string, TablePlacement>();
 	private drawing: Drawing | null = null;
 	private frame = 0;
 	private resize: { id: string; pointerId: number; startY: number; startH: number; h: number } | null = null;
 	private lastUserEditAt = 0;
 	private clearancePending = false;
 	private nextClearances: { text: Text; version: number; items: InkClearance[] } | null = null;
+	private readonly fingerTouches = new Map<number, { startX: number; startY: number; lastX: number; lastY: number; moved: boolean }>();
+	private pendingStylus: { id: number; pt: Point } | null = null;
+	private lastPenAt = 0;
+	private scrollActive = false;
+	private scrollVy = 0;
+	private scrollLastAt = 0;
+	private scrollFrame = 0;
+	private lastHandledMove: PointerEvent | null = null;
+	private readonly win: Window | null;
 
 	constructor(private readonly view: EditorView, private readonly host: InkHost) {
+		this.win = view.scrollDOM.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null);
 		this.svg = svgEl("svg", "inkback-layer");
 		// Highlights sit under the text, like CodeMirror's selection layer, so the text stays crisp.
 		this.hlSvg = svgEl("svg", "inkback-layer inkback-under");
@@ -304,13 +338,21 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		view.scrollDOM.append(this.hlSvg, this.svg);
 
 		const sd = view.scrollDOM;
+		sd.addEventListener("scroll", this.onTableScroll, true);
 		sd.addEventListener("pointerdown", this.onDown, true);
 		sd.addEventListener("pointermove", this.onMove, true);
 		sd.addEventListener("pointerup", this.onUp, true);
 		sd.addEventListener("pointercancel", this.onUp, true);
-		sd.addEventListener("lostpointercapture", this.onUp, true);
 		sd.addEventListener("touchstart", this.onTouch, { capture: true, passive: false });
 		sd.addEventListener("touchmove", this.onTouch, { capture: true, passive: false });
+		sd.addEventListener("touchend", this.onTouchEnd, { capture: true, passive: false });
+		sd.addEventListener("touchcancel", this.onTouchEnd, true);
+		sd.addEventListener("mousedown", this.onBlockMouse, true);
+		sd.addEventListener("click", this.onBlockMouse, true);
+		(view.dom ?? sd).addEventListener("focusin", this.onFocusIn, true);
+		this.win?.addEventListener?.("pointermove", this.onMove, true);
+		this.win?.addEventListener?.("pointerup", this.onUp, true);
+		this.win?.addEventListener?.("pointercancel", this.onUp, true);
 		// Things above the text (properties, a banner) can resize without CodeMirror reporting it.
 		// Obsidian puts them in .cm-sizer, beside the content container, so watch the sizer and its children.
 		this.resized = new ResizeObserver(() => this.scheduleRender());
@@ -389,6 +431,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 				for (const [id, entry] of this.pos) {
 					const next: StrokePos = { linePos: u.changes.mapPos(entry.linePos, 1) };
 					if (entry.charPos !== undefined) next.charPos = u.changes.mapPos(entry.charPos, 1);
+					if (entry.cellPos !== undefined) next.cellPos = u.changes.mapPos(entry.cellPos, 1);
 					if (entry.textRange !== undefined) {
 						const from = u.changes.mapPos(entry.textRange[0], 1);
 						const to = u.changes.mapPos(entry.textRange[1], -1);
@@ -422,13 +465,26 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		for (const id of this.pending) window.clearTimeout(id);
 		this.pending.clear();
 		const sd = this.view.scrollDOM;
+		sd.removeEventListener("scroll", this.onTableScroll, true);
 		sd.removeEventListener("pointerdown", this.onDown, true);
 		sd.removeEventListener("pointermove", this.onMove, true);
 		sd.removeEventListener("pointerup", this.onUp, true);
 		sd.removeEventListener("pointercancel", this.onUp, true);
-		sd.removeEventListener("lostpointercapture", this.onUp, true);
 		sd.removeEventListener("touchstart", this.onTouch, true);
 		sd.removeEventListener("touchmove", this.onTouch, true);
+		sd.removeEventListener("touchend", this.onTouchEnd, true);
+		sd.removeEventListener("touchcancel", this.onTouchEnd, true);
+		sd.removeEventListener("mousedown", this.onBlockMouse, true);
+		sd.removeEventListener("click", this.onBlockMouse, true);
+		(this.view.dom ?? sd).removeEventListener("focusin", this.onFocusIn, true);
+		this.win?.removeEventListener?.("pointermove", this.onMove, true);
+		this.win?.removeEventListener?.("pointerup", this.onUp, true);
+		this.win?.removeEventListener?.("pointercancel", this.onUp, true);
+		this.fingerTouches.clear();
+		this.pendingStylus = null;
+		this.scrollActive = false;
+		this.stopScrollMomentum();
+		this.lastHandledMove = null;
 		if (this.frame) window.cancelAnimationFrame(this.frame);
 		this.resized.disconnect();
 		this.children.disconnect();
@@ -504,6 +560,10 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const line = text.line(Math.min(ln, text.lines - 1) + 1);
 		const delta = ln - s.anchor.line;
 		const pos: StrokePos = { linePos: line.from };
+		if (s.table) {
+			const row = text.line(Math.min(Math.max(0, ln + (s.table.row ?? 0)), text.lines - 1) + 1);
+			pos.cellPos = row.from + (sourceCells(row.text)[s.table.column]?.from ?? 0);
+		}
 		if (s.char) {
 			const cln = Math.min(Math.max(0, s.char.line + delta), text.lines - 1);
 			const cl = text.line(cln + 1);
@@ -602,6 +662,13 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			const followed = followLine(entry.linePos);
 			const nextLine = text.lineAt(Math.min(followed.from, text.length));
 			const next: StrokePos = { linePos: nextLine.from };
+			if (entry.cellPos !== undefined) {
+				if (!fullReplace && !followed.moved) next.cellPos = u.changes.mapPos(entry.cellPos, 1);
+				else if (s.table) {
+					const row = text.line(Math.min(Math.max(0, nextLine.number - 1 + (s.table.row ?? 0)), text.lines - 1) + 1);
+					next.cellPos = row.from + (sourceCells(row.text)[s.table.column]?.from ?? 0);
+				}
+			}
 			if (entry.charPos !== undefined) {
 				if (nextLine.text === was.text && entry.charPos >= was.from && entry.charPos <= was.to) {
 					next.charPos = Math.min(nextLine.from + (entry.charPos - was.from), nextLine.to);
@@ -657,6 +724,13 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			if (s.space || this.staleRemote.has(s.id)) continue;
 			const entry = this.pos.get(s.id);
 			if (!entry) continue;
+			if (s.table && entry.cellPos !== undefined) {
+				const cellLine = text.lineAt(Math.min(entry.cellPos, text.length));
+				const ch = entry.cellPos - cellLine.from;
+				const column = sourceCells(cellLine.text).findIndex(c => ch >= c.from && ch <= c.to);
+				const row = cellLine.number - text.lineAt(Math.min(entry.linePos, text.length)).number;
+				if (column >= 0) s.table = { ...s.table, column, ...(row || s.table.row !== undefined ? { row } : {}) };
+			}
 			if (s.text && entry.textRange) {
 				const from = Math.min(entry.textRange[0], text.length);
 				const to = Math.max(from, Math.min(entry.textRange[1], text.length));
@@ -840,11 +914,40 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		return inkScale(doc?.ink.metrics, this.readMetrics(this.view));
 	}
 
+	private layerRect(r: InkRect, originX: number): InkRect {
+		const v = this.view;
+		return { x: (r.x - originX) / (v.scaleX || 1), y: (r.y - v.documentTop) / (v.scaleY || 1), width: r.width / (v.scaleX || 1), height: r.height / (v.scaleY || 1) };
+	}
+
+	private tableCells(originX: number): TableCell[] {
+		const v = this.view;
+		return measureTableCells(v.contentDOM, textLines(v.state.doc), table => {
+			try { return v.state.doc.lineAt(v.posAtDOM(table)).number - 1; }
+			catch { return null; }
+		}).map(c => ({ ...c, box: this.layerRect(c.box, originX), content: this.layerRect(c.content, originX) }));
+	}
+
+	private tableTargetRects(anchor: TableAnchor, cell: TableCell, originX: number): InkRect[] | undefined {
+		if (anchor.from === undefined || anchor.to === undefined) return undefined;
+		return cell.el ? cellTextRects(cell.el, anchor.from, anchor.to, anchor).map(r => this.layerRect(r, originX)) : [];
+	}
+
+	private tableCellForStroke(s: Stroke, entry: StrokePos, cells: TableCell[]): TableCell | undefined {
+		if (!s.table) return undefined;
+		const text = this.view.state.doc;
+		const row = entry.cellPos !== undefined ? text.lineAt(Math.min(entry.cellPos, text.length)) : null;
+		const ln = row ? row.number - 1 : text.lineAt(Math.min(entry.linePos, text.length)).number - 1 + (s.table.row ?? 0);
+		const mappedColumn = row ? sourceCells(row.text).findIndex(c => entry.cellPos! - row.from >= c.from && entry.cellPos! - row.from <= c.to) : -1;
+		const column = mappedColumn >= 0 ? mappedColumn : s.table.column;
+		return cells.find(c => c.line === ln && c.column === column);
+	}
+
 	private measure(view: EditorView): Measured {
 		const col = this.columnBounds(view);
 		const geo = this.readGeometry(col);
 		const spaceTops = this.spaceTopsNow(view);
 		const origins = new Map<string, [number, number]>();
+		const tables = new Map<string, TablePlacement>();
 		const doc = this.doc;
 		const scale = inkScale(doc?.ink.metrics, this.readMetrics(view));
 		const [kx, ky] = scale;
@@ -853,6 +956,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			const sx = view.scaleX || 1;
 			const sy = view.scaleY || 1;
 			const originX = col.left;
+			const cells = this.tableCells(originX);
 			for (const s of doc.ink.strokes) {
 				if (s.space) {
 					const t = spaceTops.get(s.space);
@@ -862,6 +966,14 @@ export class InkLayer implements PluginValue, AnchorOwner {
 				const entry = this.pos.get(s.id);
 				if (entry === undefined) continue;
 				const lineFrom = text.lineAt(Math.min(entry.linePos, text.length)).from;
+				if (s.table) {
+					const cell = this.tableCellForStroke(s, entry, cells);
+					if (cell) {
+						const rects = this.tableTargetRects(s.table, cell, originX);
+						const placement = placeTableStroke(s, cell, scale, rects);
+						if (placement) { tables.set(s.id, placement); origins.set(s.id, placement.origin); continue; }
+					}
+				}
 				const top = view.lineBlockAt(lineFrom).top;
 				let ox = 0;
 				let oy = top;
@@ -884,11 +996,11 @@ export class InkLayer implements PluginValue, AnchorOwner {
 				origins.set(s.id, [ox, oy]);
 			}
 		}
-		const clearances = this.measureClearances(view, origins, scale[1]);
-		return { geo, origins, spaceTops, scale, clearances };
+		const clearances = this.measureClearances(view, origins, scale[1], tables);
+		return { geo, origins, spaceTops, scale, clearances, tables };
 	}
 
-	private measureClearances(view: EditorView, origins: Map<string, [number, number]>, ky: number): InkClearance[] {
+	private measureClearances(view: EditorView, origins: Map<string, [number, number]>, ky: number, tables: Map<string, TablePlacement>): InkClearance[] {
 		const doc = this.doc;
 		const current = view.state.field(inkClearanceField, false)?.clearances ?? [];
 		if (!doc || this.host.settings.earlierRounds === "hide") return [];
@@ -911,7 +1023,11 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			const charPos = Math.min(entry.charPos ?? entry.linePos, text.length);
 			if (!visible.has(charPos)) visible.set(charPos, view.coordsAtPos(charPos, 1) !== null);
 			// Keep already measured room for off-screen blocks until their text is rendered again.
-			if (visible.get(charPos)) bottoms.set(pos, Math.max(bottoms.get(pos)!, strokeBottom(stroke, origin[1], ky)));
+			if (visible.get(charPos)) {
+				const placement = tables.get(stroke.id);
+				const bottom = placement?.parts ? Math.max(...placement.parts.flat().map(p => p[1])) + stroke.size * ky / 2 : strokeBottom(stroke, origin[1], placement?.scale[1] ?? ky);
+				bottoms.set(pos, Math.max(bottoms.get(pos)!, bottom));
+			}
 		}
 		const gap = this.readMetrics(view).lineHeight / 2;
 		return [...bottoms].sort((a, b) => a[0] - b[0]).flatMap(([pos, bottom]) => {
@@ -957,7 +1073,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		this.origins = m.origins;
 		this.spaceTops = m.spaceTops;
 		this.scale = m.scale;
-		const [kx, ky] = m.scale;
+		this.tables = m.tables;
 		this.applyGeometry();
 		const doc = this.doc;
 		const strokes = doc?.ink.strokes ?? [];
@@ -972,6 +1088,8 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		for (const s of strokes) {
 			const o = m.origins.get(s.id);
 			if (!o) continue;
+			const placement = m.tables.get(s.id);
+			const [kx, ky] = placement?.scale ?? m.scale;
 			keep.add(s.id);
 			let rec = this.els.get(s.id);
 			if (!rec || rec.stroke !== s) {
@@ -982,6 +1100,11 @@ export class InkLayer implements PluginValue, AnchorOwner {
 				rec = { el, stroke: s, transform: "" };
 				this.els.set(s.id, rec);
 			}
+			if (placement?.parts) {
+				// Each wrapped fragment is its own path, so there is no diagonal ink between rows.
+				paint(rec.el, { ...s, size: s.size * (m.scale[0] + m.scale[1]) / 2, points: placement.parts[0] }, 0, 0);
+				rec.el.setAttribute("d", placement.parts.map(points => strokePath({ ...s, size: s.size * (m.scale[0] + m.scale[1]) / 2, points }, 0, 0).d).join(" "));
+			} else if (s.table?.fit === "underline") paint(rec.el, s, 0, 0);
 			const tf = kx === 1 && ky === 1 ? `translate(${o[0]} ${o[1]})` : `translate(${o[0]} ${o[1]}) scale(${kx} ${ky})`;
 			if (rec.transform !== tf) {
 				rec.el.setAttribute("transform", tf);
@@ -999,20 +1122,325 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	}
 
 	// -- input --------------------------------------------------------------------------------
+	private onTableScroll = (e: Event): void => { if (e.target !== this.view.scrollDOM) this.scheduleRender(); };
 
 	private isUi(t: EventTarget | null): boolean {
-		return t instanceof Element && t.closest(".inkback-space-ui, .inkback-toolbar") !== null;
+		const el = t instanceof Element ? t : t instanceof Node ? t.parentElement : null;
+		return el !== null && el.closest(".inkback-space-ui, .inkback-toolbar") !== null;
+	}
+
+	private stopScrollMomentum(): void {
+		if (this.scrollFrame) {
+			window.cancelAnimationFrame(this.scrollFrame);
+			this.scrollFrame = 0;
+		}
+		this.scrollVy = 0;
+	}
+
+	private startScrollMomentum(): void {
+		if (Math.abs(this.scrollVy) < 0.15 || this.drawing || this.fingerTouches.size > 0) {
+			this.scrollVy = 0;
+			return;
+		}
+		if (Date.now() - this.scrollLastAt > 120) {
+			this.scrollVy = 0;
+			return;
+		}
+		let prev = performance.now();
+		const step = (now: number): void => {
+			this.scrollFrame = 0;
+			if (this.drawing || this.fingerTouches.size > 0 || !this.host.locksEditorInput?.()) {
+				this.scrollVy = 0;
+				return;
+			}
+			const dt = Math.min(32, Math.max(4, now - prev));
+			prev = now;
+			const sd = this.view.scrollDOM;
+			const before = sd.scrollTop;
+			sd.scrollTop = before + this.scrollVy * dt;
+			this.scrollVy *= Math.pow(0.94, dt / 16.67);
+			if (Math.abs(this.scrollVy) < 0.05 || Math.abs(sd.scrollTop - before) < 0.1) {
+				this.scrollVy = 0;
+				return;
+			}
+			this.scrollFrame = window.requestAnimationFrame(step);
+		};
+		this.scrollFrame = window.requestAnimationFrame(step);
+	}
+
+	private applyFingerScroll(deltaY: number, now: number): void {
+		if (deltaY === 0) return;
+		const sd = this.view.scrollDOM;
+		const deltaScroll = -deltaY;
+		sd.scrollTop += deltaScroll;
+		const dt = Math.max(1, now - this.scrollLastAt);
+		if (dt < 120) {
+			const inst = Math.max(-4, Math.min(4, deltaScroll / dt));
+			this.scrollVy = this.scrollVy * 0.65 + inst * 0.35;
+		} else {
+			this.scrollVy = 0;
+		}
+		this.scrollLastAt = now;
+	}
+
+	private toLayerTouch(t: Touch): Point {
+		const r = this.svg.getBoundingClientRect();
+		const sx = this.view.scaleX || 1;
+		const sy = this.view.scaleY || 1;
+		const force = (t as Touch & { force?: number }).force ?? 0;
+		const p = force > 0 ? Math.min(1, force) : 0.5;
+		return [(t.clientX - r.left) / sx, (t.clientY - r.top) / sy, p];
+	}
+
+	private penTool(): InkTool | null {
+		return this.host.toolFor({ pointerType: "pen", button: 0, buttons: 1 } as PointerEvent);
+	}
+
+	private beginStroke(pointerId: number, source: "pointer" | "touch", tool: InkTool, readPoint: () => Point, pointerType: string): boolean {
+		if (!this.doc?.loaded) return false;
+		const stylusTouchId = source === "touch" ? pointerId : this.pendingStylus?.id;
+		if (pointerType === "pen") this.pendingStylus = null;
+		if (this.drawing) {
+			// iOS WebKit can drop pointerup/pointercancel and reuse the Apple Pencil's pointerId;
+			// always finish the stale stroke so writing never freezes.
+			this.finishDrawing(false);
+		}
+		this.doc.claim(this);
+		const fresh = this.measure(this.view);
+		this.geo = fresh.geo;
+		this.origins = fresh.origins;
+		this.spaceTops = fresh.spaceTops;
+		this.scale = fresh.scale;
+		this.tables = fresh.tables;
+		this.applyGeometry();
+		const pt = readPoint();
+		if (tool === "space") {
+			this.insertSpaceAt(pt[1]);
+			return true;
+		}
+		// Only capture mouse pointers: on iPadOS WebKit, setPointerCapture on an ancestor (scrollDOM)
+		// triggers spurious lostpointercapture and dropped stylus events. Window listeners track pen/touch.
+		if (source === "pointer" && pointerType === "mouse") {
+			try {
+				this.view.scrollDOM.setPointerCapture(pointerId);
+			} catch {
+				// Ignore if the pointer is no longer active.
+			}
+		}
+		const at = this.svg.getBoundingClientRect();
+		this.drawing = {
+			pointerId, source, pointerType, stylusTouchId: pointerType === "pen" ? stylusTouchId : undefined,
+			tool, points: [pt], erased: new Set(), lastX: pt[0], lastY: pt[1], ox: at.left, oy: at.top,
+		};
+		if (tool === "eraser") this.eraseTo(pt[0], pt[1]);
+		this.queueLive();
+		return true;
+	}
+
+	private appendPoint(d: Drawing, pt: Point): void {
+		if (d.tool === "eraser") {
+			this.eraseTo(pt[0], pt[1]);
+			return;
+		}
+		const last = d.points[d.points.length - 1];
+		if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.4) return;
+		d.points.push(pt);
 	}
 
 	private readonly onTouch = (e: TouchEvent): void => {
-		if (!this.doc || !this.host.inkEnabled() || this.isUi(e.target)) return;
+		if (this.isUi(e.target)) return;
+		const locked = this.host.locksEditorInput?.() ?? false;
+		const canBlock = Boolean(this.doc && this.host.inkEnabled());
+		if (!canBlock && !locked) return;
+		const now = Date.now();
+		let hasStylus = false;
+		const activeTouches = e.touches;
+		if (activeTouches) {
+			for (let i = 0; i < activeTouches.length; i++) {
+				const t = activeTouches[i] as Touch & { touchType?: string };
+				if (t.touchType === "stylus") {
+					hasStylus = true;
+					this.lastPenAt = now;
+					break;
+				}
+			}
+		}
+		let handledStylus = false;
 		for (let i = 0; i < e.changedTouches.length; i++) {
 			const t = e.changedTouches[i] as Touch & { touchType?: string };
-			if (blocksTouch(t.touchType, this.host.settings.fingerDraws)) {
+			if (t.touchType === "stylus") {
+				hasStylus = true;
+				this.lastPenAt = now;
+				handledStylus = true;
+				if (canBlock) {
+					this.scrollActive = false;
+					this.stopScrollMomentum();
+					if (e.cancelable) e.preventDefault();
+					e.stopPropagation();
+					if (e.type === "touchstart") {
+						const drawing = this.drawing;
+						if (drawing?.source === "pointer" && drawing.pointerType === "pen") {
+							drawing.stylusTouchId = t.identifier;
+						} else if (!drawing) {
+							this.pendingStylus = { id: t.identifier, pt: this.toLayerTouch(t) };
+						}
+					} else if (e.type === "touchmove") {
+						if (this.drawing && this.drawing.source === "touch" && this.drawing.pointerId === t.identifier) {
+							this.rebase(this.drawing);
+							this.appendPoint(this.drawing, this.toLayerTouch(t));
+							this.queueLive();
+						} else if (!this.drawing) {
+							// Fallback if WebKit suppressed pointerdown/pointermove while palm was resting.
+							const tool = this.penTool();
+							if (tool && tool !== "space") {
+								const pending = this.pendingStylus && this.pendingStylus.id === t.identifier ? this.pendingStylus : null;
+								this.pendingStylus = null;
+								const started = this.beginStroke(
+									t.identifier,
+									"touch",
+									tool,
+									() => (pending ? pending.pt : this.toLayerTouch(t)),
+									"pen",
+								);
+								if (started && this.drawing && pending) {
+									this.appendPoint(this.drawing, this.toLayerTouch(t));
+									this.queueLive();
+								}
+							}
+						}
+					}
+				}
+			} else if (canBlock && blocksTouch(t.touchType, this.host.settings.fingerDraws)) {
+				this.scrollActive = false;
+				this.stopScrollMomentum();
 				if (e.cancelable) e.preventDefault();
 				return;
 			}
 		}
+		if (handledStylus) return;
+		if (!locked) return;
+		// Keep resting palms from bubbling to Obsidian's workspace swipe/pull-down gesture handlers.
+		e.stopPropagation();
+		const palmBlocked = blocksPalmTouch(this.drawing !== null, hasStylus, this.lastPenAt, now);
+		if (palmBlocked) {
+			this.scrollActive = false;
+			this.stopScrollMomentum();
+		}
+		if (e.type === "touchstart") {
+			this.stopScrollMomentum();
+			for (let i = 0; i < e.changedTouches.length; i++) {
+				const t = e.changedTouches[i] as Touch & { touchType?: string };
+				if (t.touchType === "stylus") continue;
+				this.fingerTouches.set(t.identifier, {
+					startX: t.clientX,
+					startY: t.clientY,
+					lastX: t.clientX,
+					lastY: t.clientY,
+					moved: false,
+				});
+			}
+			return;
+		}
+		if (e.type !== "touchmove") return;
+		if (e.cancelable) e.preventDefault();
+		let sumDy = 0;
+		let movedCount = 0;
+		for (let i = 0; i < e.changedTouches.length; i++) {
+			const t = e.changedTouches[i] as Touch & { touchType?: string };
+			if (t.touchType === "stylus") continue;
+			const rec = this.fingerTouches.get(t.identifier);
+			if (!rec) continue;
+			const dy = t.clientY - rec.lastY;
+			rec.lastX = t.clientX;
+			rec.lastY = t.clientY;
+			if (!rec.moved && exceededTapMove(rec.startX, rec.startY, t.clientX, t.clientY)) rec.moved = true;
+			sumDy += dy;
+			movedCount++;
+		}
+		if (palmBlocked || this.host.settings.fingerDraws) return;
+		if (this.fingerTouches.size === 1) {
+			const [rec] = this.fingerTouches.values();
+			if (!this.scrollActive && startsSingleFingerScroll(rec.lastX - rec.startX, rec.lastY - rec.startY)) {
+				this.scrollActive = true;
+				this.scrollLastAt = now;
+				this.scrollVy = 0;
+			}
+			if (this.scrollActive && movedCount > 0) this.applyFingerScroll(sumDy / movedCount, now);
+		} else if (this.fingerTouches.size === 2) {
+			const [a, b] = this.fingerTouches.values();
+			if (!this.scrollActive && startsTwoFingerScroll(a.lastY - a.startY, b.lastY - b.startY)) {
+				this.scrollActive = true;
+				this.scrollLastAt = now;
+				this.scrollVy = 0;
+			}
+			if (this.scrollActive && movedCount > 0) this.applyFingerScroll(sumDy / movedCount, now);
+		} else if (this.fingerTouches.size >= 3) {
+			this.scrollActive = false;
+			this.stopScrollMomentum();
+		}
+	};
+
+	private readonly onTouchEnd = (e: TouchEvent): void => {
+		const locked = this.host.locksEditorInput?.() ?? false;
+		const remaining = e.touches ? e.touches.length : 0;
+		let suppress = false;
+		let endedStylus = false;
+		for (let i = 0; i < e.changedTouches.length; i++) {
+			const t = e.changedTouches[i] as Touch & { touchType?: string };
+			const endsDrawing = this.drawing?.stylusTouchId === t.identifier;
+			const isStylusTouch = t.touchType === "stylus" || endsDrawing || this.pendingStylus?.id === t.identifier;
+			if (isStylusTouch) {
+				endedStylus = true;
+				this.lastPenAt = Date.now();
+				if (endsDrawing) {
+					// The touch release can arrive even when the matching pointer release is lost.
+					this.finishDrawing(e.type === "touchcancel");
+				} else if (this.pendingStylus?.id === t.identifier) {
+					const pending = this.pendingStylus;
+					this.pendingStylus = null;
+					if (e.type === "touchend" && !this.drawing) {
+						const tool = this.penTool();
+						if (tool && this.beginStroke(pending.id, "touch", tool, () => pending.pt, "pen") && this.drawing) {
+							this.finishDrawing(false);
+						}
+					}
+				}
+				continue;
+			}
+			const rec = this.fingerTouches.get(t.identifier);
+			this.fingerTouches.delete(t.identifier);
+			if (
+				e.type === "touchend" &&
+				rec !== undefined &&
+				shouldSuppressTouchTap(t.touchType, rec.moved, locked, remaining, this.drawing !== null)
+			) {
+				suppress = true;
+			}
+		}
+		if (this.fingerTouches.size === 0 && this.scrollActive) {
+			this.scrollActive = false;
+			if (e.type === "touchend" && locked && !this.drawing && !isPenPalmCooldownActive(this.lastPenAt, Date.now())) {
+				this.startScrollMomentum();
+			} else {
+				this.stopScrollMomentum();
+			}
+		}
+		if ((suppress || endedStylus) && !this.isUi(e.target)) {
+			if (e.cancelable) e.preventDefault();
+			e.stopPropagation();
+		}
+	};
+
+	private readonly onBlockMouse = (e: MouseEvent): void => {
+		if (!this.host.locksEditorInput?.() || this.isUi(e.target)) return;
+		e.preventDefault();
+		e.stopPropagation();
+	};
+
+	private readonly onFocusIn = (e: FocusEvent): void => {
+		if (!this.host.locksEditorInput?.() || this.isUi(e.target)) return;
+		const target = e.target as Node | null;
+		if (target && typeof target.instanceOf === "function" && target.instanceOf(HTMLElement)) target.blur();
 	};
 
 	private toLayer(e: PointerEvent): Point {
@@ -1024,64 +1452,109 @@ export class InkLayer implements PluginValue, AnchorOwner {
 	}
 
 	private readonly onDown = (e: PointerEvent): void => {
-		if (this.resize || this.drawing || this.isUi(e.target) || !this.doc?.loaded) return;
+		if (this.isUi(e.target)) return;
+		if (e.pointerType === "pen") {
+			this.lastPenAt = Date.now();
+			this.scrollActive = false;
+			this.stopScrollMomentum();
+		}
 		const tool = this.host.toolFor(e);
-		if (!tool) return;
-		e.preventDefault();
-		e.stopPropagation();
-		this.doc.claim(this);
-		const fresh = this.measure(this.view);
-		this.geo = fresh.geo;
-		this.origins = fresh.origins;
-		this.spaceTops = fresh.spaceTops;
-		this.scale = fresh.scale;
-		this.applyGeometry();
-		const pt = this.toLayer(e);
-		if (tool === "space") {
-			this.insertSpaceAt(pt[1]);
+		if (!tool) {
+			if (e.pointerType === "pen") this.pendingStylus = null;
+			if (this.host.locksEditorInput?.() && e.pointerType === "touch") e.stopPropagation();
 			return;
 		}
-		this.view.scrollDOM.setPointerCapture(e.pointerId);
-		const at = this.svg.getBoundingClientRect();
-		this.drawing = { pointerId: e.pointerId, tool, points: [pt], erased: new Set(), lastX: pt[0], lastY: pt[1], ox: at.left, oy: at.top };
-		if (tool === "eraser") this.eraseTo(pt[0], pt[1]);
-		this.queueLive();
+		if (this.resize) {
+			if (e.pointerType === "pen" && this.resize.pointerId !== e.pointerId) this.endResize();
+			else return;
+		}
+		if (!this.doc?.loaded) return;
+		e.preventDefault();
+		e.stopPropagation();
+		this.beginStroke(e.pointerId, "pointer", tool, () => this.toLayer(e), e.pointerType);
 	};
 
 	private readonly onMove = (e: PointerEvent): void => {
+		if (e === this.lastHandledMove) return;
 		if (this.resize && e.pointerId === this.resize.pointerId) {
+			this.lastHandledMove = e;
 			e.preventDefault();
 			this.moveResize(e);
 			return;
 		}
 		const d = this.drawing;
-		if (!d || e.pointerId !== d.pointerId) return;
+		if (!d) {
+			// Recover if iOS WebKit dropped pointerdown while a palm was resting but still delivered
+			// pen pointermove with active contact (buttons !== 0 or pressure > 0).
+			if (
+				e.currentTarget === this.view.scrollDOM &&
+				e.pointerType === "pen" &&
+				(e.buttons !== 0 || e.pressure > 0) &&
+				!this.isUi(e.target)
+			) {
+				const tool = this.host.toolFor(e);
+				if (tool && tool !== "space") {
+					this.lastPenAt = Date.now();
+					this.scrollActive = false;
+					this.stopScrollMomentum();
+					if (this.beginStroke(e.pointerId, "pointer", tool, () => this.toLayer(e), e.pointerType)) {
+						this.lastHandledMove = e;
+						e.preventDefault();
+						e.stopPropagation();
+					}
+				}
+			}
+			return;
+		}
+		if (d.source !== "pointer" || e.pointerId !== d.pointerId) return;
+		this.lastHandledMove = e;
+		if (e.pointerType === "pen") {
+			// Pencil Hover after a missed pointerup reports buttons=0 and pressure=0.
+			if (e.buttons === 0 && e.pressure === 0) {
+				this.finishDrawing(false);
+				return;
+			}
+			this.lastPenAt = Date.now();
+		}
 		e.preventDefault();
 		e.stopPropagation();
 		this.rebase(d);
 		const evs = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
-		for (const ev of evs.length ? evs : [e]) {
-			const pt = this.toLayer(ev);
-			if (d.tool === "eraser") this.eraseTo(pt[0], pt[1]);
-			else {
-				const last = d.points[d.points.length - 1];
-				if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.4) continue;
-				d.points.push(pt);
-			}
-		}
+		for (const ev of evs.length ? evs : [e]) this.appendPoint(d, this.toLayer(ev));
 		this.queueLive();
 	};
 
 	private readonly onUp = (e: PointerEvent): void => {
+		if (e.pointerType === "pen") this.lastPenAt = Date.now();
 		if (this.resize && e.pointerId === this.resize.pointerId) {
 			this.endResize();
 			return;
 		}
 		const d = this.drawing;
-		if (!d || e.pointerId !== d.pointerId) return;
+		if (!d || d.source !== "pointer" || e.pointerId !== d.pointerId) {
+			if (
+				e.currentTarget === this.view.scrollDOM &&
+				!this.isUi(e.target) &&
+				this.host.locksEditorInput?.() &&
+				e.pointerType === "touch"
+			) {
+				e.stopPropagation();
+			}
+			return;
+		}
+		this.finishDrawing(e.type === "pointercancel");
+	};
+
+	private finishDrawing(cancelled: boolean): void {
+		const d = this.drawing;
+		if (!d) return;
 		this.rebase(d);
 		this.drawing = null;
-		if (this.view.scrollDOM.hasPointerCapture(e.pointerId)) this.view.scrollDOM.releasePointerCapture(e.pointerId);
+		try {
+			if (this.view.scrollDOM.hasPointerCapture(d.pointerId)) this.view.scrollDOM.releasePointerCapture(d.pointerId);
+		} catch {
+			// Ignore if WebKit already dropped pointer capture.
+		}
 		this.live.setAttribute("d", "");
 		this.eraserRing.classList.remove("is-on");
 		if (!this.doc) return;
@@ -1090,9 +1563,9 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			else this.scheduleRender();
 			return;
 		}
-		if (e.type === "pointercancel" && d.points.length < 3) return;
+		if (cancelled && d.points.length < 3) return;
 		this.commitStroke(d);
-	};
+	}
 
 	/**
 	 * The layer moved on screen while the pen was down (a reply or a synced edit landed above and the
@@ -1161,7 +1634,12 @@ export class InkLayer implements PluginValue, AnchorOwner {
 			if (d.erased.has(s.id)) continue;
 			const o = this.origins.get(s.id);
 			if (!o) continue;
-			if (hitsStroke(s.points, s.size, o[0], o[1], d.lastX, d.lastY, x, y, ERASER_RADIUS, kx, ky)) d.erased.add(s.id);
+			const placement = this.tables.get(s.id);
+			const [px, py] = placement?.scale ?? [kx, ky];
+			const hit = placement?.parts
+				? placement.parts.some(points => hitsStroke(points, s.size * (kx + ky) / 2, 0, 0, d.lastX, d.lastY, x, y, ERASER_RADIUS))
+				: hitsStroke(s.points, s.size, o[0], o[1], d.lastX, d.lastY, x, y, ERASER_RADIUS, px, py);
+			if (hit) d.erased.add(s.id);
 		}
 		d.lastX = x;
 		d.lastY = y;
@@ -1209,6 +1687,19 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const sy = view.scaleY || 1;
 		const originX = this.columnBounds(view).left;
 		const tolX = Math.max(8, curMetrics.charWidth * 1.5);
+		const cells = this.tableCells(originX);
+		const directTableStroke = this.anchorTablePoints(d.points, originX, scale, cells);
+		const relatedTableStroke = base.tool === "pen" && directTableStroke?.anchor.fit !== "box" && directTableStroke?.anchor.fit !== "underline"
+			? this.relatedTableCapture(d.points, round, base.color, scale, originX, cells) : null;
+		const tableStroke = relatedTableStroke ?? directTableStroke;
+		if (tableStroke) {
+			const { cell, anchor } = tableStroke;
+			const line = text.lineAt(tableStroke.lineFrom);
+			const stroke: Stroke = { ...base, size: canonSize, id: newId(), anchor: { line: line.number - 1, hash: hashLine(line.text) }, points: toCanon(d.points, ...tableStroke.origin), table: anchor, round };
+			this.pos.set(stroke.id, { linePos: line.from, cellPos: text.line(cell.line + 1).from + cell.from });
+			doc.addStrokes([stroke]);
+			return;
+		}
 
 		if (base.tool === "highlighter") {
 			const hl = this.highlighterTextRange(d.points, originX, sx, sy, tolX);
@@ -1309,6 +1800,149 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		}
 		this.pos.set(stroke.id, entry);
 		doc.addStrokes([stroke]);
+	}
+
+	private anchorTablePoints(points: readonly Point[], originX: number, scale: [number, number], cells = this.tableCells(originX)): TableCapture | null {
+		const bounds = bbox(points);
+		const closed = isClosedPoints(points, bounds);
+		const cell = tableCellFor(points, cells, closed);
+		if (!cell) return null;
+		const [kx, ky] = scale;
+		const line = this.view.state.doc.line(cell.line + 1);
+		const top = this.view.lineBlockAt(line.from).top;
+		// Closed letters in a margin note are handwriting, not enclosures of the cell.
+		const enclosesText = closed && bounds.x < cell.content.x + cell.content.width / 2 &&
+			bounds.x + bounds.w > cell.content.x + cell.content.width / 2 &&
+			bounds.y < cell.content.y + cell.content.height / 2 && bounds.y + bounds.h > cell.content.y + cell.content.height / 2 &&
+			bounds.w >= cell.content.width * 0.65 && bounds.h >= cell.content.height * 0.65;
+		const anchor = tableAnchor(cell, top, kx, ky, enclosesText ? "box" : "rigid");
+		if (closed && cell.el) {
+			const sx = this.view.scaleX || 1, sy = this.view.scaleY || 1;
+			const loop = points.map(([x, y, p]): Point => [originX + x * sx, this.view.documentTop + y * sy, p]);
+			const hit = enclosureRange(cell.el, loop);
+			if (hit) {
+				const { rect, ...target } = hit;
+				Object.assign(anchor, tableAnchor(cell, top, kx, ky, "box", this.layerRect(rect, originX)), target);
+			}
+		}
+		if (!closed && bounds.w >= this.readMetrics(this.view).charWidth * 2 && bounds.h <= this.readMetrics(this.view).lineHeight * 0.35 && cell.el) {
+			const sx = this.view.scaleX || 1, sy = this.view.scaleY || 1;
+			const hit = underlineRange(cell.el, { x: originX + bounds.x * sx, y: this.view.documentTop + bounds.y * sy, width: bounds.w * sx, height: bounds.h * sy });
+			if (hit) {
+				const { rect, ...target } = hit;
+				Object.assign(anchor, tableAnchor(cell, top, kx, ky, "underline", this.layerRect(rect, originX)), target);
+			}
+		}
+		return { cell, anchor, lineFrom: line.from, origin: [0, top] };
+	}
+
+	/** Connected arrows and handwriting use a rigid frame pinned to their enclosing word/phrase. */
+	private relatedTableCapture(points: readonly Point[], round: number | undefined, color: string, scale: [number, number], originX: number, cells: TableCell[], excludeId?: string, requireQuote = false): TableCapture | null {
+		if (!this.doc || !cells.length || !points.length) return null;
+		const metrics = this.readMetrics(this.view);
+		const unit = (metrics.charWidth / 8 + metrics.lineHeight / 24) / 2;
+		const join = TOUCH_JOIN_PX * unit;
+		const bounds = bbox(points);
+		let best: { s: Stroke; entry: StrokePos; cell: TableCell; placement: TablePlacement; point: [number, number]; score: number } | null = null;
+		for (let i = this.doc.ink.strokes.length - 1; i >= 0; i--) {
+			const s = this.doc.ink.strokes[i], t = s.table;
+			if (s.id === excludeId || s.tool !== "pen" || !t || t.fit === "underline" || s.round !== round || this.staleRemote.has(s.id)) continue;
+			if (requireQuote ? !t.quote : !t.quote && t.fit !== "box" && !t.pin) continue;
+			const entry = this.pos.get(s.id), placement = this.tables.get(s.id);
+			if (!entry || !placement) continue;
+			const cell = this.tableCellForStroke(s, entry, cells);
+			if (!cell) continue;
+			const probes = [points[0], points[points.length - 1]];
+			let contact = closestStrokePoint(s.points, placement.origin, placement.scale, probes[0]);
+			const end = closestStrokePoint(s.points, placement.origin, placement.scale, probes[1]);
+			if (end.distance < contact.distance) contact = end;
+			let score = contact.distance;
+			if (score > join) {
+				if (strokesTouch(points, 0, 0, s.points, ...placement.origin, join, ...placement.scale)) {
+					for (let p = 0; p < points.length; p += Math.max(1, Math.floor(points.length / 32))) {
+						const c = closestStrokePoint(s.points, placement.origin, placement.scale, points[p]);
+						if (c.distance < contact.distance) contact = c;
+					}
+					score = join + contact.distance;
+				} else {
+					// Continue the handwritten label at the arrow's end without joining unrelated circles.
+					const b = bbox(s.points);
+					const x = b.x * placement.scale[0] + placement.origin[0], y = b.y * placement.scale[1] + placement.origin[1];
+					const w = b.w * placement.scale[0], h = b.h * placement.scale[1];
+					const dx = Math.max(0, bounds.x - x - w, x - bounds.x - bounds.w);
+					const dy = Math.max(0, bounds.y - y - h, y - bounds.y - bounds.h);
+					if (t.fit !== "rigid" || s.color !== color || dx > MARGIN_JOIN_X * unit || dy > MARGIN_LINE_Y * unit) continue;
+					score = 100 * unit + dx + dy;
+				}
+			}
+			if (!best || score < best.score) best = { s, entry, cell, placement, point: contact.point, score };
+		}
+		if (!best) return null;
+		const { s, entry, cell, placement, point } = best;
+		const t = s.table!;
+		const line = this.view.state.doc.lineAt(Math.min(entry.linePos, this.view.state.doc.length));
+		const pin = t.pin ?? {
+			x: ((point[0] - placement.origin[0]) / placement.scale[0] - t.frame.x) / t.frame.width,
+			y: ((point[1] - placement.origin[1]) / placement.scale[1] - t.frame.y) / t.frame.height,
+		};
+		const anchor: TableAnchor = { ...t, column: cell.column, row: cell.line - (line.number - 1), fit: "rigid", pin };
+		const inherited = placeTableStroke({ ...s, table: anchor }, cell, scale, this.tableTargetRects(anchor, cell, originX));
+		return inherited ? { cell, anchor, lineFrom: line.from, origin: inherited.origin } : null;
+	}
+
+	/** Upgrade legacy and cell-only anchors on the layout where the ink still lines up. */
+	anchorVisibleTableInk(): number {
+		const doc = this.doc;
+		if (!doc?.loaded) return 0;
+		const originX = this.columnBounds(this.view).left;
+		const cells = this.tableCells(originX);
+		const measured = this.measure(this.view);
+		this.origins = measured.origins;
+		this.tables = measured.tables;
+		const sources = sourceTables(textLines(this.view.state.doc));
+		const candidates = doc.ink.strokes.flatMap(s => {
+			if (s.space || s.table?.quote || s.table?.fit === "underline" || this.staleRemote.has(s.id)) return [];
+			const origin = measured.origins.get(s.id), entry = this.pos.get(s.id);
+			if (!origin || !entry) return [];
+			const scale = measured.tables.get(s.id)?.scale ?? measured.scale;
+			const ln = this.view.state.doc.lineAt(entry.linePos).number - 1;
+			const source = sources.find(t => ln >= t.start && ln <= t.end);
+			if (!source) return [];
+			const points = s.points.map(([x, y, p]): Point => [x * scale[0] + origin[0], y * scale[1] + origin[1], p]);
+			return [{ s, origin, scale, ln, points, cells: cells.filter(c => c.line >= source.start && c.line <= source.end) }];
+		});
+		const upgraded = new Set<string>();
+		const apply = (candidate: (typeof candidates)[number], capture: TableCapture): void => {
+			const { s, origin, scale, ln } = candidate;
+			const rects = this.tableTargetRects(capture.anchor, capture.cell, originX);
+			const target = rects === undefined ? capture.cell.content : unionRects(rects);
+			if (!target) return;
+			// Express the new target in this stroke's existing coordinate frame. No point or ordinary anchor changes.
+			const table: TableAnchor = { ...s.table, ...capture.anchor, row: capture.cell.line - ln, frame: {
+				...s.table?.frame, ...capture.anchor.frame,
+				x: (target.x - origin[0]) / scale[0], y: (target.y - origin[1]) / scale[1],
+				width: target.width / scale[0], height: target.height / scale[1],
+			} };
+			if (JSON.stringify(s.table) === JSON.stringify(table)) return;
+			s.table = table;
+			const line = this.view.state.doc.line(capture.cell.line + 1);
+			this.pos.set(s.id, { ...this.pos.get(s.id)!, cellPos: line.from + capture.cell.from });
+			const placement = placeTableStroke(s, capture.cell, measured.scale, rects);
+			if (placement) this.tables.set(s.id, placement);
+			upgraded.add(s.id);
+		};
+		// Resolve enclosed words first, so the following arrow and label can inherit their target.
+		for (const candidate of candidates) {
+			const capture = this.anchorTablePoints(candidate.points, originX, measured.scale, candidate.cells);
+			if (capture?.anchor.fit === "box") apply(candidate, capture);
+		}
+		for (const candidate of candidates) {
+			if (upgraded.has(candidate.s.id)) continue;
+			const capture = this.relatedTableCapture(candidate.points, candidate.s.round, candidate.s.color, measured.scale, originX, candidate.cells, candidate.s.id, true);
+			if (capture) apply(candidate, capture);
+		}
+		if (upgraded.size) { doc.claim(this); doc.emit("local"); this.host.store.scheduleSave(doc); }
+		return upgraded.size;
 	}
 
 	/** Sample stroke points to determine whether the stroke genuinely sits over text vs. merely grazing a longer adjacent line. */
@@ -1446,7 +2080,7 @@ export class InkLayer implements PluginValue, AnchorOwner {
 
 		for (let i = doc.ink.strokes.length - 1; i >= 0; i--) {
 			const s = doc.ink.strokes[i];
-			if (s.tool !== "pen" || s.space || s.round !== round) continue;
+			if (s.tool !== "pen" || s.space || s.table || s.round !== round) continue;
 			const o = this.origins.get(s.id);
 			const pos = this.pos.get(s.id);
 			if (!o || !pos) continue;
@@ -1572,7 +2206,11 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const ky = this.scale[1];
 		const visualH = Math.round(sp.height * ky);
 		this.resize = { id, pointerId: e.pointerId, startY: e.clientY, startH: visualH, h: sp.height };
-		this.view.scrollDOM.setPointerCapture(e.pointerId);
+		try {
+			this.view.scrollDOM.setPointerCapture(e.pointerId);
+		} catch {
+			// Ignore transient capture failure.
+		}
 	}
 
 	private moveResize(e: PointerEvent): void {
@@ -1602,16 +2240,56 @@ export class InkLayer implements PluginValue, AnchorOwner {
 		const r = this.resize;
 		this.resize = null;
 		if (!r) return;
-		if (this.view.scrollDOM.hasPointerCapture(r.pointerId)) this.view.scrollDOM.releasePointerCapture(r.pointerId);
+		try {
+			if (this.view.scrollDOM.hasPointerCapture(r.pointerId)) this.view.scrollDOM.releasePointerCapture(r.pointerId);
+		} catch {
+			// Ignore if capture was already released.
+		}
 		this.doc?.resizeSpace(r.id, r.h);
 	}
 }
 
 let inkOverlay: ViewPlugin<InkLayer> | null = null;
 
-/** The editor extension: the spaces field and the ink layer plugin. */
-export function registerInk(host: InkHost): { extension: Extension; plugin: ViewPlugin<InkLayer> } {
+/** Toggle whether CodeMirror's editable surface is locked while drawing on mobile. */
+export const setInputLocked = StateEffect.define<boolean>();
+
+/**
+ * Locks `EditorView.editable` and `EditorView.contentAttributes` (`contenteditable="false"`,
+ * `inputmode="none"`) at highest precedence when mobile drawing is active so palm touches cannot
+ * summon the virtual keyboard, while emitting nothing when unlocked so Obsidian's own
+ * editable/read-only state stays untouched.
+ */
+export function createInputLockExtension(initialLocked: () => boolean): {
+	field: StateField<boolean>;
+	extension: Extension;
+} {
+	const field = StateField.define<boolean>({
+		create: () => initialLocked(),
+		update(locked, tr) {
+			for (const e of tr.effects) if (e.is(setInputLocked)) return e.value;
+			return locked;
+		},
+		provide: (f) => [
+			Prec.highest(EditorView.editable.computeN([f], (state) => (state.field(f) ? [false] : []))),
+			Prec.highest(
+				EditorView.contentAttributes.computeN([f], (state) =>
+					state.field(f) ? [{ contenteditable: "false", inputmode: "none" }] : [],
+				),
+			),
+		],
+	});
+	return { field, extension: field };
+}
+
+/** The editor extension: the spaces field, clearance field, mobile input lock, and ink layer plugin. */
+export function registerInk(host: InkHost): {
+	extension: Extension;
+	plugin: ViewPlugin<InkLayer>;
+	inputLockField: StateField<boolean>;
+} {
+	const lock = createInputLockExtension(() => host.locksEditorInput?.() ?? false);
 	const plugin = ViewPlugin.define((view) => new InkLayer(view, host));
 	inkOverlay = plugin;
-	return { extension: [spacesField, inkClearanceField, plugin], plugin };
+	return { extension: [spacesField, inkClearanceField, lock.extension, plugin], plugin, inputLockField: lock.field };
 }

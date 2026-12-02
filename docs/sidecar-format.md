@@ -30,6 +30,10 @@ The format is version 2 of the Pencil Layer sidecar, so existing Pencil Layer in
 
 New strokes on a line also carry `char`: `{line, ch, dx, dy}`, the character under the stroke's left edge and the stroke's offset from that character's top-left, so the stroke follows the character when the line rewraps. Pencil Layer and inkback both read it.
 
+Table strokes optionally carry `table`: `{column, fit, frame: {x, y, width, height}}`. `anchor` identifies the source row, `column` is zero-based, and `frame` records the authored text bounds in canonical CSS pixels (x from the text column, y from the anchor line). An optional signed `row` offset identifies another source row relative to `anchor.line`, allowing old whole-table anchors to be upgraded without changing their points or ordinary anchors. The stored points retain their ordinary v2 coordinates.
+
+`from` and `to` optionally identify a range in the cell's rendered text. `quote`, `before` and `after` preserve the selected text and nearby context so it remains identifiable after edits and across formatting changes. `fit: "box"` fits a circle to that range (or the whole cell for older anchors). `"rigid"` preserves handwriting proportions and follows the same target. Its optional normalized `pin: {x, y}` keeps a connected arrow/note attached to a point on the target when the text bounds change. `"underline"` draws separate paths when its range wraps. These fields work in editing and reading views; other renderers can continue using the ordinary line anchor. The explicit upgrade command can refine both legacy anchors and older cell-only anchors on the layout where the ink still aligns.
+
 Two review fields are optional. `round` on a stroke records the draft round it was drawn for. Sending advances the local draft round; the note's `review_round` frontmatter tracks applied replies. `review` records the last *Send* and additional session state. Keys the plugin does not know are kept on save, so a sidecar written by another tool survives a round trip.
 
 ## Agent conversation files

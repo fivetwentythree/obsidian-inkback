@@ -1,8 +1,9 @@
 import { App, MarkdownView, Modal, Notice, Platform, Plugin, Setting } from "obsidian";
+import type { StateField } from "@codemirror/state";
 import type { EditorView, ViewPlugin } from "@codemirror/view";
-import { InkLayer, registerInk } from "./editor";
+import { InkLayer, registerInk, setInputLocked } from "./editor";
 import type { InkHost } from "./host";
-import { paletteFor, toolForPointer } from "./input";
+import { locksEditorInput, paletteFor, toolForPointer } from "./input";
 import { DELIVERY_LABEL, applyTextChanges, buildUnboxedReplyPatch, sha256Hex, type DeliveryView } from "./protocol";
 import { registerReading } from "./reading";
 import { applyLineEdit, approveEdit, reviewState, upsertFrontmatterField, type ReviewState } from "./review";
@@ -78,6 +79,7 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 	private activeTool: ActiveTool = "text";
 	private lastDrawTool: "pen" | "highlighter" = "pen";
 	private inkPlugin!: ViewPlugin<InkLayer>;
+	private inputLockField!: StateField<boolean>;
 	private readonly toolbars = new Map<MarkdownView, Toolbar>();
 
 	async onload(): Promise<void> {
@@ -104,6 +106,7 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 
 		const ink = registerInk(this);
 		this.inkPlugin = ink.plugin;
+		this.inputLockField = ink.inputLockField;
 		this.registerEditorExtension(ink.extension);
 		this.register(registerReading(this, (pp) => this.registerMarkdownPostProcessor(pp)));
 
@@ -133,12 +136,23 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 				this.syncToolbars();
 			}),
 		);
-		this.registerEvent(workspace.on("layout-change", () => this.syncToolbars()));
-		this.registerEvent(workspace.on("active-leaf-change", () => this.syncToolbars()));
+		this.registerEvent(
+			workspace.on("layout-change", () => {
+				this.syncToolbars();
+				this.syncInputLocks();
+			}),
+		);
+		this.registerEvent(
+			workspace.on("active-leaf-change", () => {
+				this.syncToolbars();
+				this.syncInputLocks();
+			}),
+		);
 		this.registerEvent(workspace.on("file-open", () => this.refreshLayers()));
 		workspace.onLayoutReady(() => {
 			void this.sessions?.hydrate().then(() => this.syncToolbars());
 			this.syncToolbars();
+			this.syncInputLocks();
 		});
 
 		this.addCommands();
@@ -168,6 +182,10 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 		return this.activeTool !== "text";
 	}
 
+	locksEditorInput(): boolean {
+		return locksEditorInput(this.activeTool, Platform.isMobile);
+	}
+
 	reviewFor(notePath: string): ReviewState {
 		const file = this.app.vault.getFileByPath(notePath);
 		const fm = file ? this.app.metadataCache.getFileCache(file)?.frontmatter : undefined;
@@ -193,6 +211,7 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 		this.activeTool = t;
 		if (t === "pen" || t === "highlighter") this.lastDrawTool = t;
 		activeDocument.body.toggleClass("inkback-drawing", t !== "text");
+		this.syncInputLocks(true);
 		for (const tb of this.toolbars.values()) tb.sync();
 	}
 
@@ -482,6 +501,23 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 	private refreshLayers(): void {
 		for (const v of this.markdownViews()) this.layerFor(v)?.refreshFile();
 		this.syncToolbars();
+		this.syncInputLocks();
+	}
+
+	private syncInputLocks(blurActive = false): void {
+		const locked = this.locksEditorInput();
+		for (const v of this.markdownViews()) {
+			const cm = (v.editor as unknown as { cm?: EditorView }).cm;
+			if (!cm) continue;
+			if (cm.state.field(this.inputLockField, false) !== locked) {
+				cm.dispatch({ effects: setInputLocked.of(locked) });
+			}
+			if (locked && blurActive) cm.contentDOM.blur();
+		}
+		if (locked && blurActive) {
+			const active = activeDocument.activeElement;
+			if (active && active.instanceOf(HTMLElement) && active.closest(".markdown-source-view")) active.blur();
+		}
 	}
 
 	private redrawAll(): void {
@@ -528,6 +564,13 @@ export default class InkbackPlugin extends Plugin implements InkHost, ToolbarHos
 		this.addCommand({ id: "cycle-earlier-rounds", name: "Show, dim or hide earlier rounds", callback: () => this.cycleEarlierRounds() });
 		this.addCommand({ id: "undo", name: "Undo ink", checkCallback: withView((v) => this.undo(v)) });
 		this.addCommand({ id: "redo", name: "Redo ink", checkCallback: withView((v) => this.redo(v)) });
+		this.addCommand({
+			id: "anchor-table-ink", name: "Anchor visible table ink to this layout",
+			checkCallback: withView(v => {
+				const count = this.layerFor(v)?.anchorVisibleTableInk() ?? 0;
+				new Notice(count ? `Anchored ${count} table strokes. Open this note on your other device to check alignment.` : "No unanchored table ink found. Run this with the table visible on the device where the ink lines up.");
+			}),
+		});
 		const tools: [ActiveTool, string][] = [
 			["pen", "Use pen"],
 			["highlighter", "Use highlighter"],

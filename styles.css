@@ -76,6 +76,33 @@ body.inkback-drawing .markdown-source-view .cm-scroller {
 	cursor: crosshair;
 }
 
+/* On touch devices, drawing mode disables native UIScrollView gestures on the scroller so a resting palm
+ * cannot steal Apple Pencil pointer events, while InkLayer handles deliberate finger scrolling cleanly. */
+body.is-mobile.inkback-drawing .markdown-source-view .cm-scroller,
+body.is-mobile.inkback-drawing .markdown-source-view .cm-content,
+body.is-mobile.inkback-drawing .markdown-source-view .cm-table-widget {
+	touch-action: none;
+}
+
+body.is-mobile.inkback-drawing .markdown-source-view .inkback-space-remove {
+	touch-action: manipulation;
+}
+
+body.is-mobile.inkback-drawing .markdown-source-view .cm-content,
+body.is-mobile.inkback-drawing .markdown-source-view .cm-table-widget {
+	-webkit-user-select: none;
+	user-select: none;
+	-webkit-touch-callout: none;
+}
+
+body.is-mobile.inkback-drawing .markdown-source-view .inline-title,
+body.is-mobile.inkback-drawing .markdown-source-view .metadata-container {
+	pointer-events: none;
+	-webkit-user-select: none;
+	user-select: none;
+	-webkit-touch-callout: none;
+}
+
 /* Reading view */
 
 .inkback-clearance {

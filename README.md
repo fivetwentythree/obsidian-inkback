@@ -164,8 +164,9 @@ Back up the note and its ink folder together. Keep the ink folder visible: Obsid
 
 ## A few limits
 
-- Draw in **editing view**. Reading view shows ink, but places it by line rather than by word.
+- Draw in **editing view**. Reading view shows ink; ordinary paragraph ink is placed by line rather than by word.
 - Word anchors help ink follow text when it wraps differently on another device. A long mark keeps its original shape, so it can still reach beyond a narrow column.
+- Table circles follow the enclosed words in editing and reading views. Connected arrows and handwritten labels move with the same target while keeping their shape. To upgrade older table ink, including cell anchors saved by earlier builds, show the table on the device where it still lines up and run **Inkback: Anchor visible table ink to this layout**, then let the sidecar sync.
 - The bridge's pictures use a basic Markdown renderer. They may differ from your Obsidian theme, especially for complex formatting.
 - Saved locally is different from delivered. Before closing the iPad, let **Send** finish. **Received by agent** confirms that the Mac has the round.
 

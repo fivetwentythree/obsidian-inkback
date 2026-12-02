@@ -11,7 +11,9 @@ import { spaceSlots } from "./blocks";
 import { clearanceHeight, strokeBottom } from "./clearance";
 import { strokePath } from "./geometry";
 import type { InkHost } from "./host";
-import { arrayLines, inkScale, resolveAnchor, splitLines } from "./model";
+import { arrayLines, inkScale, resolveAnchor, splitLines, type InkRect, type Stroke } from "./model";
+import { cellTextRects, measureTableCells } from "./table-dom";
+import { placeTableStroke } from "./tables";
 import { isEarlierRound } from "./review";
 import type { InkDoc } from "./store";
 
@@ -73,6 +75,7 @@ class InkSection extends MarkdownRenderChild {
 
 	onload(): void {
 		this.register(this.doc.subscribe(() => this.queue()));
+		this.registerDomEvent(this.containerEl, "scroll", () => this.queue(), true);
 		this.observer = new ResizeObserver(() => this.queue());
 		this.observer.observe(this.containerEl);
 		this.queue();
@@ -121,7 +124,7 @@ class InkSection extends MarkdownRenderChild {
 		const lineHeight = parseFloat(cs.lineHeight) || fontSize * 1.5;
 		const [kx, ky] = inkScale(ink.metrics, { fontSize, lineHeight, charWidth: measureReadingCharWidth(el, cs, fontSize) });
 
-		const paint = (parent: SVGElement, s: (typeof ink.strokes)[number], ox: number, oy: number): void => {
+		const paint = (parent: SVGElement, s: (typeof ink.strokes)[number], ox: number, oy: number, scale: [number, number] = [kx, ky]): void => {
 			const spec = strokePath(s, 0, 0);
 			if (!spec.d) return;
 			const p = svg("path", "inkback-stroke");
@@ -134,7 +137,8 @@ class InkSection extends MarkdownRenderChild {
 				p.setAttribute("stroke-width", String(s.size));
 				if (spec.dash) p.setAttribute("stroke-dasharray", spec.dash);
 			}
-			const tf = kx === 1 && ky === 1 ? `translate(${ox} ${oy})` : `translate(${ox} ${oy}) scale(${kx} ${ky})`;
+			const [px, py] = scale;
+			const tf = px === 1 && py === 1 ? `translate(${ox} ${oy})` : `translate(${ox} ${oy}) scale(${px} ${py})`;
 			p.setAttribute("transform", tf);
 			if (isEarlierRound(s.round, review, draftRound)) p.classList.add("inkback-earlier");
 			if (s.tool === "highlighter") p.classList.add("inkback-hl-stroke");
@@ -143,6 +147,16 @@ class InkSection extends MarkdownRenderChild {
 
 		const span = L1 - L0 + 1;
 		const box = el.getBoundingClientRect();
+		const local = (r: InkRect): InkRect => ({ ...r, x: r.x - box.left, y: r.y - box.top });
+		const cells = measureTableCells(el, src, table => this.ctx.getSectionInfo(table)?.lineStart ?? L0)
+			.map(c => ({ ...c, box: local(c.box), content: local(c.content) }));
+		const placementFor = (s: Stroke, ln: number) => {
+			const cell = s.table ? cells.find(c => c.line === ln + (s.table?.row ?? 0) && c.column === s.table?.column) : undefined;
+			if (!cell) return null;
+			const rects = s.table?.from !== undefined && s.table.to !== undefined
+				? cell.el ? cellTextRects(cell.el, s.table.from, s.table.to, s.table).map(local) : [] : undefined;
+			return placeTableStroke(s, cell, [kx, ky], rects);
+		};
 		let textHeight = el.offsetHeight;
 		// List items carry their line (counted from the section start); other lines are spread evenly.
 		const item = (ln: number): HTMLElement | null => el.querySelector<HTMLElement>(`li[data-line="${ln - L0}"]`);
@@ -184,7 +198,8 @@ class InkSection extends MarkdownRenderChild {
 				if (!isEarlierRound(s.round, review, draftRound)) continue;
 				const [ln] = resolveAnchor(src, s.anchor.line, s.anchor.hash);
 				const host = item(ln) ?? el;
-				const bottom = strokeBottom(s, rowTop(ln), ky);
+				const placement = placementFor(s, ln);
+				const bottom = placement?.parts ? Math.max(...placement.parts.flat().map(p => p[1])) + s.size * ky / 2 : strokeBottom(s, placement?.origin[1] ?? rowTop(ln), placement?.scale[1] ?? ky);
 				const flowBottom = host === el ? textHeight : host.getBoundingClientRect().bottom - box.top;
 				room.set(host, Math.max(room.get(host) ?? 0, clearanceHeight(bottom, flowBottom, lineHeight / 2)));
 			}
@@ -202,7 +217,12 @@ class InkSection extends MarkdownRenderChild {
 			}
 			for (const s of inSection) {
 				const [ln] = resolveAnchor(src, s.anchor.line, s.anchor.hash);
-				paint(s.tool === "highlighter" ? under : layer, s, 0, rowTop(ln));
+				const parent = s.tool === "highlighter" ? under : layer;
+				const placement = placementFor(s, ln);
+				if (placement?.parts) {
+					for (const points of placement.parts) paint(parent, { ...s, points, size: s.size * (kx + ky) / 2 }, 0, 0, [1, 1]);
+				} else if (placement) paint(parent, s, ...placement.origin, placement.scale);
+				else paint(parent, s, 0, rowTop(ln));
 			}
 			el.addClass("inkback-section");
 			el.append(under, layer);

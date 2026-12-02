@@ -53,6 +53,30 @@ export interface CharAnchor {
 	dy: number;
 }
 
+export interface InkRect {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+/** Optional cell frame, in canonical coordinates relative to the stroke's source row. */
+export interface TableAnchor {
+	column: number;
+	/** Target row relative to anchor.line, used when upgrading old whole-table anchors. */
+	row?: number;
+	frame: InkRect;
+	fit: "box" | "rigid" | "underline";
+	/** Offsets and context in the cell's rendered text for a word, phrase or underline. */
+	from?: number;
+	to?: number;
+	quote?: string;
+	before?: string;
+	after?: string;
+	/** Normalized point on the target that a rigid arrow/note follows as the target changes size. */
+	pin?: { x: number; y: number };
+}
+
 /**
  * The char anchor that keeps a new stroke where it was drawn: the stroke's origin is the char's
  * top-left plus (kx * dx, ky * dy), so it equals (0, lineTop) now and follows the char when the
@@ -106,6 +130,7 @@ export function rescaleStroke(s: Stroke, kx: number, ky: number): Stroke {
 		const r = (v: number): number => Math.round(v * 10) / 10 + 0;
 		out.char = { ...s.char, dx: r(s.char.dx * kx), dy: r(s.char.dy * ky) };
 	}
+	if (s.table) out.table = { ...s.table, frame: { ...s.table.frame, x: s.table.frame.x * kx, y: s.table.frame.y * ky, width: s.table.frame.width * kx, height: s.table.frame.height * ky } };
 	return out;
 }
 
@@ -120,6 +145,7 @@ export interface Stroke {
 	shape?: ShapeKind;
 	text?: TextRange;
 	char?: CharAnchor;
+	table?: TableAnchor;
 	space?: string;
 	/** Review round the stroke was drawn for (1-based). Written by this plugin; inkback ignores it. */
 	round?: number;
@@ -235,7 +261,7 @@ const round = (v: number, digits: number): number => {
 /** Integer quantization; `+ 0` turns -0 into 0 so equal input always gives equal JSON. */
 const quant = (v: number, scale: number): number => Math.round(v * scale) + 0;
 
-const STROKE_KEYS = new Set(["id", "tool", "color", "size", "style", "anchor", "xy", "p", "points", "shape", "text", "char", "space", "round", "page"]);
+const STROKE_KEYS = new Set(["id", "tool", "color", "size", "style", "anchor", "xy", "p", "points", "shape", "text", "char", "table", "space", "round", "page"]);
 const SPACE_KEYS = new Set(["id", "after", "height"]);
 const REVIEW_KEYS = new Set(["round", "submittedAt"]);
 const FILE_KEYS = new Set(["version", "contentWidth", "metrics", "strokes", "spaces", "pages", "review"]);
@@ -320,9 +346,23 @@ export function parseStroke(raw: unknown): Stroke | null {
 		s.char = { line: c.line, ch: c.ch, dx: round(c.dx, 1), dy: round(c.dy, 1) };
 	}
 	if (typeof raw.space === "string" && raw.space) s.space = raw.space;
+	const tb = raw.table;
+	if (isObj(tb) && isIndex(tb.column) && (tb.row === undefined || (isNum(tb.row) && Number.isInteger(tb.row))) && ["box", "rigid", "underline"].includes(String(tb.fit)) && isObj(tb.frame)) {
+		const f = tb.frame;
+		const hasRange = isIndex(tb.from) && isIndex(tb.to) && tb.to > tb.from;
+		const validRange = tb.from === undefined && tb.to === undefined ? tb.fit !== "underline" : hasRange;
+		const validText = (tb.quote === undefined || (hasRange && typeof tb.quote === "string" && tb.quote.length > 0)) &&
+			(tb.before === undefined || typeof tb.before === "string") && (tb.after === undefined || typeof tb.after === "string");
+		const validPin = tb.pin === undefined || (isObj(tb.pin) && isNum(tb.pin.x) && isNum(tb.pin.y));
+		if (isNum(f.x) && isNum(f.y) && isNum(f.width) && f.width > 0 && isNum(f.height) && f.height > 0 &&
+			validRange && validText && validPin) {
+			s.table = { ...tb, column: tb.column, fit: tb.fit as TableAnchor["fit"], frame: { ...f, x: f.x, y: f.y, width: f.width, height: f.height } };
+		}
+	}
 	if (isIndex(raw.round) && raw.round > 0) s.round = raw.round;
 	const ex = extras(raw, STROKE_KEYS);
 	if (ex) s.extra = ex;
+	if (raw.table !== undefined && !s.table) s.extra = { ...s.extra, table: raw.table };
 	return s;
 }
 
@@ -475,6 +515,7 @@ export function serializeStroke(s: Stroke): Record<string, unknown> {
 	if (s.shape) out.shape = s.shape;
 	if (s.text) out.text = { ch: s.text.ch, endLine: s.text.endLine, endCh: s.text.endCh };
 	if (s.char && !s.text) out.char = { line: s.char.line, ch: s.char.ch, dx: round(s.char.dx, 1), dy: round(s.char.dy, 1) };
+	if (s.table) out.table = s.table;
 	if (s.space) out.space = s.space;
 	if (s.round) out.round = s.round;
 	if (s.extra) for (const [k, v] of Object.entries(s.extra)) if (!hasOwn(out, k)) setProp(out, k, v);
